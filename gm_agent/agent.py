@@ -3,6 +3,7 @@
 Donne à GM Home, à Hector et à Claude un accès contrôlé à ce que le jeton d'API REST ne permet pas :
   - le Supervisor (extensions, sauvegardes, réseau, journaux)      → /supervisor/<chemin>
   - le canal WebSocket de Home Assistant (pièces, registre des entités, tableau Énergie…) → POST /ws
+    (sous l'identité de l'appelant ; en-tête « X-GM-Agent-As: supervisor » pour l'identité technique)
   - l'API REST de Home Assistant, par commodité                    → /core/<chemin>
 
 Sécurité :
@@ -24,7 +25,7 @@ import time
 import aiohttp
 from aiohttp import web
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 PORT = 8099
 SUPERVISOR = os.environ.get("GM_AGENT_SUPERVISOR_URL", "http://supervisor")  # modifiable pour les tests
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
@@ -123,13 +124,21 @@ async def core(request: web.Request) -> web.Response:
     return await relais(request, f"{SUPERVISOR}/core/api")
 
 
-async def commande_ws(session: aiohttp.ClientSession, message: dict) -> dict:
-    """Envoie UNE commande WebSocket à Home Assistant et renvoie sa réponse (type « result »)."""
-    async with session.ws_connect(f"{SUPERVISOR}/core/websocket", timeout=DELAI_WS) as ws:
+async def commande_ws(session: aiohttp.ClientSession, message: dict, jeton: str | None = None) -> dict:
+    """Envoie UNE commande WebSocket à Home Assistant et renvoie sa réponse (type « result »).
+
+    Par défaut, sous l'identité de l'appelant (son jeton) : les réglages propres à l'utilisateur
+    (avertissement de la boutique Marketplace…) s'appliquent et les actions sont tracées à son nom.
+    Sans jeton : identité technique du Supervisor."""
+    if jeton:
+        url = (await url_core(session)).replace("http", "ws", 1) + "/api/websocket"
+    else:
+        url = f"{SUPERVISOR}/core/websocket"
+    async with session.ws_connect(url, timeout=DELAI_WS) as ws:
         accueil = await ws.receive_json(timeout=DELAI_WS)
         if accueil.get("type") != "auth_required":
             raise RuntimeError(f"réponse inattendue : {accueil}")
-        await ws.send_json({"type": "auth", "access_token": SUPERVISOR_TOKEN})
+        await ws.send_json({"type": "auth", "access_token": jeton or SUPERVISOR_TOKEN})
         auth = await ws.receive_json(timeout=DELAI_WS)
         if auth.get("type") != "auth_ok":
             raise RuntimeError(f"authentification WebSocket refusée : {auth.get('type')}")
@@ -149,7 +158,10 @@ async def ws(request: web.Request) -> web.Response:
         return web.json_response({"erreur": "champ « type » attendu"}, status=400)
     message.pop("id", None)
     try:
-        reponse = await commande_ws(request.app["session"], message)
+        entete = request.headers.get("Authorization", "")
+        comme_supervisor = request.headers.get("X-GM-Agent-As", "").lower() == "supervisor"
+        jeton = None if comme_supervisor else entete[7:].strip()
+        reponse = await commande_ws(request.app["session"], message, jeton)
     except asyncio.TimeoutError:
         return web.json_response({"erreur": "délai dépassé"}, status=504)
     except Exception as err:  # noqa: BLE001

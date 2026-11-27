@@ -9,7 +9,7 @@ Donne à GM Home, à Hector et à Claude un accès contrôlé à ce que l'API RE
 | Route | Rôle |
 |---|---|
 | `GET /sante` | Vérifie que l'agent répond |
-| `POST /ws` | Une commande WebSocket de Home Assistant (pièces, registre des entités, tableau Énergie…), corps JSON `{"type": "…", …}` |
+| `POST /ws` | Une commande WebSocket de Home Assistant (pièces, registre des entités, tableau Énergie…), corps JSON `{"type": "…", …}`, sous l'identité de l'appelant (en-tête `X-GM-Agent-As: supervisor` pour l'identité technique) |
 | `* /supervisor/<chemin>` | API du Supervisor (extensions, sauvegardes, réseau, journaux) |
 | `* /core/<chemin>` | API REST de Home Assistant |
 

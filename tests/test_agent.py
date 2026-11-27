@@ -22,7 +22,8 @@ async def faux_serveur():
         ws = web.WebSocketResponse(); await ws.prepare(r)
         await ws.send_json({"type": "auth_required"})
         m = await ws.receive_json()
-        await ws.send_json({"type": "auth_ok" if m.get("access_token") == "jeton-supervisor" else "auth_invalid"})
+        attendu = "jeton-supervisor" if r.path.startswith("/core") else ADMIN
+        await ws.send_json({"type": "auth_ok" if m.get("access_token") == attendu else "auth_invalid"})
         cmd = await ws.receive_json()
         await ws.send_json({"id": cmd["id"], "type": "event", "event": {}})
         await ws.send_json({"id": cmd["id"], "type": "result", "success": cmd["type"] != "echec", "result": {"recu": cmd["type"]}})
@@ -32,6 +33,7 @@ async def faux_serveur():
     app.router.add_route("*", "/network/{x:.*}", reseau)
     app.router.add_get("/core/api/{c:.*}", api_core)
     app.router.add_get("/core/websocket", websocket)
+    app.router.add_get("/api/websocket", websocket)
     runner = web.AppRunner(app); await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0); await site.start()
     return runner, site._server.sockets[0].getsockname()[1]
@@ -63,3 +65,8 @@ async def test_websocket(client):
     assert r.status == 200 and (await r.json())["result"] == {"recu": "config/area_registry/list"}
     assert (await client.post("/ws", headers=h, json={"type": "echec"})).status == 400
     assert (await client.post("/ws", headers=h, json={"pas": "de type"})).status == 400
+
+async def test_websocket_identite_supervisor(client):
+    h = {"Authorization": f"Bearer {ADMIN}", "X-GM-Agent-As": "supervisor"}
+    r = await client.post("/ws", headers=h, json={"type": "backup/config/info"})
+    assert r.status == 200
