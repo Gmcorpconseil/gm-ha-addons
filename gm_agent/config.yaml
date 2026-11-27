@@ -1,0 +1,20 @@
+name: GM Agent
+version: "1.0.0"
+slug: gm_agent
+description: >-
+  Agent de GM Home : donne à GM Home, à Hector et à Claude un accès contrôlé au Supervisor et au canal
+  WebSocket de Home Assistant (extensions, sauvegardes, réseau, pièces, tableau Énergie), par le tunnel Cloudflare.
+url: https://github.com/Gmcorpconseil/gm-ha-addons
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: services
+boot: auto
+hassio_api: true
+hassio_role: admin
+homeassistant_api: true
+ports:
+  8099/tcp: 8099
+ports_description:
+  8099/tcp: API de l'agent (protégée par un jeton Home Assistant administrateur)
