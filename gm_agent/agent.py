@@ -24,7 +24,7 @@ import time
 import aiohttp
 from aiohttp import web
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 PORT = 8099
 SUPERVISOR = os.environ.get("GM_AGENT_SUPERVISOR_URL", "http://supervisor")  # modifiable pour les tests
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
