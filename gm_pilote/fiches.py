@@ -435,7 +435,8 @@ JOUR_ROUGE = {
     "mode": "Désactivé",  # activée à la bascule (l'automatisation Home Assistant « delestage_jour_rouge » est alors coupée)
     "reglages": {"temperature_minimale": {"nom": "Température minimale", "valeur": 15, "unite": "°C", "min": 10, "max": 19, "pas": 0.5}},
     "quand": [{"brique": "tempo", "jour": "aujourdhui", "couleur": "Rouge", "periode": "heures_pleines"}],
-    "seulement_si": [{"brique": "location", "active": False}],
+    # Pas de condition « location » : la maison n'est pas louée les jours rouges ; le Jour rouge l'emporte (Grégory, 30/11/2026)
+    "seulement_si": [],
     "faire": [{"brique": "arreter_chauffage", "appareils": {"type": "chauffage"}},
               {"brique": "eteindre", "appareils": {"seulement": ["switch.chauffage_sonoff_1000a9271b"]}}],
     "a_la_fin": "remettre_comme_avant",

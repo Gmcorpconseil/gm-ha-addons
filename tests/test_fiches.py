@@ -239,11 +239,11 @@ def test_jour_rouge_coupe_a_6_h_garde_fou_puis_remet_a_22_h():
     assert {"service": "climate.set_preset_mode", "entite": "climate.maison_room_0_climatisation", "donnees": {"preset_mode": "prog"}} in f["etapes"]
 
 
-def test_jour_rouge_rien_en_location_ni_un_jour_blanc():
+def test_jour_rouge_rien_un_jour_blanc_mais_l_emporte_sur_la_location():
     r, reg = FicheRoutine({**JOUR_ROUGE, "mode": "Automatique"}, DEFAUTS, INV_ROUGE), {"mode": "Automatique"}
     assert not [x for x in r.decider(obs_rouge(tempo="Blanc"), {}, reg, a(9, 0, 3)) if x["type"] == "agir"]
     o = obs_rouge(); o["etats"]["input_boolean.mode_location"]["state"] = "on"
-    assert not [x for x in r.decider(o, {}, reg, a(9, 0, 3)) if x["type"] == "agir"]
+    assert [x for x in r.decider(o, {}, reg, a(9, 0, 3)) if x["type"] == "agir"]   # pas de location les jours rouges
 
 
 async def test_bascule_indicateur_couleur_du_jour_et_chocs(tmp_path):
