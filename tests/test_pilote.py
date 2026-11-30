@@ -198,6 +198,9 @@ class FauxHA:
         elif service == "climate.set_hvac_mode":
             self.e[ent]["state"] = donnees["hvac_mode"]
 
+    async def carnet(self, debut, fin):
+        return []
+
     async def publier(self, entite, etat, attributs):
         self.publie[entite] = (etat, json.loads(json.dumps(attributs)))
 
@@ -268,3 +271,31 @@ async def test_reprise_memoire_0_1_0(tmp_path):
     (tmp_path / "memoire.json").write_text(json.dumps({"strategies": {"chauffe_eau": {"demarrages": 2}}, "propositions": [], "compteur": 5}))
     p = Pilote(faux(), OPT, tmp_path)
     assert p.mem["routines"]["chauffe_eau"]["demarrages"] == 2 and p.mem["pilotes"] == {}
+
+
+def test_programmations_observees_et_chocs():
+    from routines import programmations_observees
+    def l(jour, h, m, etat="on", e="switch.1_filtration", **ctx):
+        return {"entity_id": e, "name": "Filtration", "state": etat, "when": datetime(2026, 11, jour, h, m, tzinfo=PARIS).isoformat(), **ctx}
+    lignes = [l(j, 1, 0 + j % 2) for j in (24, 25, 26)] + [l(j, 2, 5, "off") for j in (24, 25)] \
+        + [l(j, 8, 11, "on", "switch.ce", context_user_id="abc") for j in (24, 25, 26)] \
+        + [l(j, 6, 0, "off", "switch.ce", context_domain="automation") for j in (24, 25, 26)]
+    p = programmations_observees(lignes)
+    assert p == [{"entite": "switch.1_filtration", "nom": "Filtration", "etat": "on", "heure": "01:00", "jours": 3}]
+    prog = [{"entite": "switch.chauffe_eau_interrupteur_1", "nom": "Chauffe-eau", "etat": "on", "heure": "22:00", "jours": 7}]
+    chocs = analyser_chocs([ChauffeEau(DEFAUTS)], {}, prog)
+    c = next(c for c in chocs if "chauffe_eau" in c["routines"] and c["exterieur"])
+    assert c["gagnant"] is None and c["noms"][1] == "Programmation « Chauffe-eau »"
+    assert next(c for c in chocs if "jour_rouge" in c["routines"] and c["exterieur"])["gagnant"] is None
+
+
+async def test_boucle_releve_programmations(tmp_path):
+    ha = faux()
+    async def carnet(debut, fin):
+        return [{"entity_id": "switch.ce", "name": "Chauffe-eau", "state": "on", "when": datetime(2026, 6, j, 22, 0, tzinfo=PARIS).isoformat()} for j in (25, 26, 27)]
+    ha.carnet = carnet
+    p = Pilote(ha, OPT, tmp_path)
+    await p.cycle(MIDI)
+    a = ha.publie["sensor.gm_pilote"][1]
+    assert a["programmations"][0]["heure"] == "22:00"
+    assert any(c["exterieur"] and "chauffe_eau" in c["routines"] for c in a["chocs"])

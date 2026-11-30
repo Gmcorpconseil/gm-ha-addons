@@ -18,9 +18,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from routines import DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines
+from routines import DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
@@ -68,6 +68,12 @@ class HomeAssistant:
         async with self.session.post(f"{self.url}/services/{domaine}/{nom}", headers=self.entetes, json=donnees) as r:
             r.raise_for_status()
 
+    async def carnet(self, debut: datetime, fin: datetime) -> list:
+        async with self.session.get(f"{self.url}/logbook/{debut.isoformat()}", headers=self.entetes,
+                                    params={"end_time": fin.isoformat()}) as r:
+            r.raise_for_status()
+            return await r.json()
+
     async def publier(self, entite: str, etat: str, attributs: dict):
         async with self.session.post(f"{self.url}/states/{entite}", headers=self.entetes,
                                      json={"state": etat, "attributes": attributs}) as r:
@@ -89,6 +95,7 @@ class Pilote:
         for cle, defaut in (("routines", {}), ("propositions", []), ("compteur", 0), ("pilotes", {})):
             self.mem.setdefault(cle, defaut)
         self.etats, self.dernier_tour, self.erreur = {}, None, None
+        self.programmations, self.programmations_le = self.mem.get("programmations", []), None
 
     # ---------- utilitaires ----------
     def _etat(self, entite):
@@ -250,6 +257,18 @@ class Pilote:
             reg[cle] = defaut if v is None else v
         return reg
 
+    async def relever_programmations(self, maintenant):
+        """Une fois par heure : programmations extérieures observées sur les 7 derniers jours."""
+        if self.programmations_le and maintenant - self.programmations_le < timedelta(hours=1):
+            return
+        self.programmations_le = maintenant
+        try:
+            lignes = await self.ha.carnet(maintenant - timedelta(days=7), maintenant)
+        except Exception as err:  # noqa: BLE001 — on garde le dernier relevé
+            log.warning("carnet de bord illisible : %s", err)
+            return
+        self.programmations = self.mem["programmations"] = programmations_observees(lignes)
+
     async def tour(self, maintenant):
         obs = self.observations()
         self.erreur = None if _nombre(self._etat(self.opt["puissance_reseau"])) is not None else "compteur de la maison indisponible"
@@ -306,7 +325,8 @@ class Pilote:
             "dernier_tour": self.dernier_tour.isoformat(timespec="seconds") if self.dernier_tour else None,
             "routines": routines, "strategies": routines,  # « strategies » : nom de la 0.1.0, lu par GM Home 1.6.0
             "pilotes": self.mem["pilotes"],
-            "chocs": analyser_chocs(self.routines, self.etats),
+            "chocs": analyser_chocs(self.routines, self.etats, self.programmations),
+            "programmations": self.programmations,
             "propositions": [{k: p[k] for k in ("id", "routine", "texte", "cree", "expire")} for p in self.mem["propositions"]],
             "journal": [{"id": x.get("id"), "le": x.get("le"), "routine": x.get("routine") or x.get("strategie"), "texte": x.get("texte"),
                          "origine": x.get("origine"), "inverse": bool(x.get("inverse")), "annule": x.get("annule")} for x in self.journal()],
@@ -316,6 +336,7 @@ class Pilote:
         self.etats = await self.ha.etats()
         await self.lire_decision(maintenant)
         if avec_routines:
+            await self.relever_programmations(maintenant)
             await self.tour(maintenant)
         self.sauver()
         await self.publier(maintenant)

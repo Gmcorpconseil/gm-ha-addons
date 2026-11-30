@@ -16,8 +16,10 @@ mémoire (gardée sur disque), ses réglages et l'heure ; elle renvoie des déci
 fois ; une routine moins prioritaire ne peut pas le lui prendre (arbitrage dans pilote.py).
 """
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 MODES = ("Automatique", "Me proposer", "Désactivé")
+FUSEAU = ZoneInfo("Europe/Paris")
 DUREE_PROPOSITION = timedelta(minutes=15)
 # Qui l'emporte en cas de choc (le plus petit gagne) — décision de Grégory du 30/11/2026
 PRIORITES = {"garde-fous": 1, "delestage": 2, "location": 3, "presence": 4, "optimisation": 5}
@@ -347,18 +349,58 @@ def externes(etats) -> list:
              "appareils": [x.strip() for x in ordre.split(",") if "." in x]}]
 
 
-def analyser_chocs(routines, etats) -> list:
-    """Chocs possibles : deux routines qui peuvent piloter le même appareil. Le plus prioritaire l'emporte ; à égalité,
-    le choc est signalé « à trancher »."""
+def programmations_observees(lignes, jours_min=3) -> list:
+    """Programmations extérieures (eWeLink, Smart Life, Alexa…) retrouvées dans le carnet de bord de Home Assistant :
+    un même changement d'état, à 10 min près, au moins `jours_min` jours différents, sans geste ni automatisation de
+    Home Assistant derrière (ni utilisateur, ni événement, ni domaine dans le contexte ; GM Pilote agit avec l'identité
+    de l'extension, donc n'apparaît pas). Les programmations restent invisibles autrement : elles vivent dans le nuage
+    des fabricants."""
+    par_cle = {}
+    for x in lignes:
+        e, etat = x.get("entity_id") or "", x.get("state")
+        if e.split(".")[0] not in ("switch", "cover", "light", "climate") or etat not in ("on", "off", "open", "closed", "heat", "auto"):
+            continue
+        if x.get("context_user_id") or x.get("context_event_type") or x.get("context_domain"):
+            continue
+        try:
+            t = datetime.fromisoformat(x["when"]).astimezone(FUSEAU)
+        except (KeyError, ValueError):
+            continue
+        par_cle.setdefault((e, etat), {"nom": x.get("name") or e, "evts": []})["evts"].append((t.hour * 60 + t.minute, t.date()))
+    res = []
+    for (e, etat), g in par_cle.items():
+        groupe = []
+        for minute, jour in sorted(g["evts"]) + [(10 ** 6, None)]:  # regroupe les heures à 10 min près
+            if groupe and minute - groupe[-1][0] > 10:
+                jours = {j for _, j in groupe}
+                if len(jours) >= jours_min:
+                    m = groupe[len(groupe) // 2][0]
+                    res.append({"entite": e, "nom": g["nom"], "etat": etat, "heure": f"{m // 60:02d}:{m % 60:02d}", "jours": len(jours)})
+                groupe = []
+            groupe.append((minute, jour))
+    return sorted(res, key=lambda p: (p["nom"], p["heure"]))
+
+
+def analyser_chocs(routines, etats, programmations=()) -> list:
+    """Chocs possibles : deux pilotes pour le même appareil. Le plus prioritaire l'emporte ; à égalité, ou face à une
+    programmation extérieure (sans priorité connue), le choc est « à trancher »."""
     fiches = [{"id": r.id, "nom": r.nom, "priorite": r.priorite, "appareils": r.appareils()} for r in routines] + externes(etats)
+    par_appareil = {}
+    for p in programmations:
+        par_appareil.setdefault(p["entite"], {"id": f"programmation:{p['entite']}", "nom": f"Programmation « {p['nom']} »",
+                                              "priorite": None, "appareils": [p["entite"]], "exterieure": True})
+    fiches += list(par_appareil.values())
     chocs = []
     for i, a in enumerate(fiches):
         for b in fiches[i + 1:]:
             communs = sorted(set(a["appareils"]) & set(b["appareils"]))
-            if communs:
-                gagnant = a if a["priorite"] < b["priorite"] else b if b["priorite"] < a["priorite"] else None
-                chocs.append({"routines": [a["id"], b["id"]], "noms": [a["nom"], b["nom"]], "appareils": communs,
-                              "gagnant": gagnant["id"] if gagnant else None})
+            if not communs:
+                continue
+            pa, pb = a["priorite"], b["priorite"]
+            gagnant = None if pa is None or pb is None else a if pa < pb else b if pb < pa else None
+            chocs.append({"routines": [a["id"], b["id"]], "noms": [a["nom"], b["nom"]], "appareils": communs,
+                          "gagnant": gagnant["id"] if gagnant else None,
+                          "exterieur": bool(a.get("exterieure") or b.get("exterieure"))})
     return chocs
 
 
