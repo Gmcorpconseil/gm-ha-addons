@@ -18,14 +18,16 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from fiches import FICHES_PAR_DEFAUT, FicheRoutine, type_appareil, verifier_fiche
 from routines import DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
 ENTITE_DECISION = "input_text.gm_pilote_decision"
-SERVICES_AUTORISES = {"switch.turn_on", "switch.turn_off", "climate.set_temperature", "climate.set_hvac_mode", "climate.set_preset_mode"}
+SERVICES_AUTORISES = {"switch.turn_on", "switch.turn_off", "light.turn_on", "light.turn_off", "climate.set_temperature",
+                      "climate.set_hvac_mode", "climate.set_preset_mode", "cover.open_cover", "cover.close_cover", "cover.set_cover_position"}
 INTERDITS = ("lock.", "alarm_control_panel.", "climate.thermostat_")  # serrure, alarme, thermostats Moes de secours
 JOURNAL_PUBLIE = 30
 DEFAUTS = {
@@ -38,7 +40,16 @@ DEFAUTS = {
     "zones_pac": ["climate.maison_room_0_climatisation", "climate.maison_room_1_climatisation",
                   "climate.maison_room_2_climatisation", "climate.maison_room_3_climatisation"],
     "pac_absence": "switch.maison_hub_cozytouch_absence",
+    "couleur_tempo_demain": "sensor.maison_rte_tempo_prochaine_couleur",
+    "sonde_exterieure": "sensor.chauffage_sonoff_1000a9271b_temperature",
+    "sonde_piscine": "sensor.tdeg_piscine_sonoff_10011feb4c_temperature",
 }
+# Inventaire des appareils pilotables : entité, nom, pièce, étage (rendu par Home Assistant)
+MODELE_INVENTAIRE = ("{% set ns = namespace(l=[]) %}{% for s in states.climate|list + states.switch|list + states.cover|list"
+                     " + states.light|list + states.water_heater|list + states.sensor|selectattr('attributes.device_class',"
+                     " 'defined')|selectattr('attributes.device_class', 'eq', 'temperature')|list %}"
+                     "{% set ns.l = ns.l + [[s.entity_id, s.name, area_name(s.entity_id), floor_name(s.entity_id)]] %}"
+                     "{% endfor %}{{ ns.l | tojson }}")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("gm_pilote")
@@ -74,6 +85,11 @@ class HomeAssistant:
             r.raise_for_status()
             return await r.json()
 
+    async def rendre(self, modele: str) -> str:
+        async with self.session.post(f"{self.url}/template", headers=self.entetes, json={"template": modele}) as r:
+            r.raise_for_status()
+            return await r.text()
+
     async def publier(self, entite: str, etat: str, attributs: dict):
         async with self.session.post(f"{self.url}/states/{entite}", headers=self.entetes,
                                      json={"state": etat, "attributes": attributs}) as r:
@@ -83,7 +99,9 @@ class HomeAssistant:
 class Pilote:
     def __init__(self, ha, options: dict, dossier: Path = DONNEES):
         self.ha, self.opt, self.dossier = ha, {**DEFAUTS, **options}, dossier
-        self.routines = creer_routines(self.opt)
+        self.inventaire, self.sondes, self.inventaire_le = {}, {}, None
+        self.fiches_refusees = {}
+        self.routines = creer_routines(self.opt) + self.charger_fiches()
         self.fichier_memoire = dossier / "memoire.json"
         self.fichier_journal = dossier / "journal.jsonl"
         try:
@@ -96,6 +114,58 @@ class Pilote:
             self.mem.setdefault(cle, defaut)
         self.etats, self.dernier_tour, self.erreur = {}, None, None
         self.programmations, self.programmations_le = self.mem.get("programmations", []), None
+
+    # ---------- fiches ----------
+    @property
+    def dossier_fiches(self):
+        return self.dossier / "routines"
+
+    def charger_fiches(self) -> list:
+        """Fiches de /data/routines/*.json (créées au premier démarrage avec les fiches par défaut)."""
+        d = self.dossier_fiches
+        if not d.exists():
+            d.mkdir(parents=True, exist_ok=True)
+            for f in FICHES_PAR_DEFAUT:
+                (d / f"{f['id']}.json").write_text(json.dumps(f, ensure_ascii=False, indent=1))
+        res, self.fiches_refusees = [], {}
+        for chemin in sorted(d.glob("*.json")):
+            try:
+                f = json.loads(chemin.read_text())
+            except ValueError:
+                self.fiches_refusees[chemin.stem] = ["fiche illisible"]
+                continue
+            raisons = verifier_fiche(f, INTERDITS) + (["identifiant différent du nom du fichier"] if f.get("id") != chemin.stem else [])
+            if raisons:
+                self.fiches_refusees[chemin.stem] = raisons
+                log.warning("fiche %s refusée : %s", chemin.stem, raisons)
+            else:
+                res.append(FicheRoutine(f, self.opt, self.inventaire))
+        return res
+
+    def enregistrer_fiche(self, f: dict):
+        (self.dossier_fiches / f"{f['id']}.json").write_text(json.dumps(f, ensure_ascii=False, indent=1))
+
+    async def relever_inventaire(self, maintenant):
+        """Une fois par heure : pièce, étage et type de chaque appareil (pour les sélecteurs des fiches)."""
+        if self.inventaire_le and maintenant - self.inventaire_le < timedelta(hours=1):
+            return
+        self.inventaire_le = maintenant
+        try:
+            lignes = json.loads(await self.ha.rendre(MODELE_INVENTAIRE))
+        except Exception as err:  # noqa: BLE001 — on garde le dernier inventaire
+            log.warning("inventaire illisible : %s", err)
+            return
+        self.inventaire.clear()
+        self.sondes.clear()
+        for ent, nom, piece, etage in lignes:
+            if ent.startswith("sensor."):
+                self.sondes.setdefault(piece, []).append(ent) if piece else None
+                continue
+            if ent == self.opt["pac_absence"]:
+                continue
+            t = type_appareil(ent, nom, piece, INTERDITS)
+            if t:
+                self.inventaire[ent] = {"nom": nom, "piece": piece, "etage": etage, "type": t}
 
     # ---------- utilitaires ----------
     def _etat(self, entite):
@@ -140,7 +210,7 @@ class Pilote:
     # ---------- garde-fous et arbitrage ----------
     def controler(self, routine, etapes) -> str | None:
         """Raison du refus, ou None si toutes les étapes sont permises."""
-        permis = set(routine.appareils())
+        permis = set(routine.appareils()) | set((getattr(routine, "fiche", None) and self._mem(routine).get("photo") or {}))
         for e in etapes:
             s, ent = e["service"], e["entite"]
             if s not in SERVICES_AUTORISES or ent.startswith(INTERDITS) or s.split(".")[0] != ent.split(".")[0] or ent not in permis:
@@ -164,6 +234,8 @@ class Pilote:
             s["state"] = donnees.get("hvac_mode")
         elif service in ("climate.set_temperature", "climate.set_preset_mode"):
             s.setdefault("attributes", {}).update(donnees)
+        elif service.startswith("cover."):
+            s["state"] = "closed" if service == "cover.close_cover" else "open"
 
     async def executer(self, maintenant, d, origine="automatique", proposition=None):
         routine = self._routine(d["routine"])
@@ -211,6 +283,8 @@ class Pilote:
                 routine.refusee(prop["cle"], self._mem(routine), maintenant)
                 await self.noter(maintenant, routine.id, f"Proposition refusée : {prop['texte']}", origine="utilisateur")
             await self._notifier_retrait(prop)
+        elif verbe in ("mode", "regler"):
+            await self.regler_fiche(maintenant, verbe, ident)
         elif verbe == "annuler":
             lignes = self.journal(limite=500)
             ligne = next((x for x in lignes if x["id"] == ident), None)
@@ -232,6 +306,33 @@ class Pilote:
         else:
             log.info("décision ignorée (inconnue ou périmée) : %s", brut)
 
+    async def regler_fiche(self, maintenant, verbe, ident):
+        """« mode:<fiche>:<Mode> » ou « regler:<fiche>:<réglage>:<valeur> » (écrits par GM Home ou Hector)."""
+        morceaux = ident.split(":")
+        routine = self._routine(morceaux[0])
+        if not isinstance(routine, FicheRoutine):
+            return
+        f = json.loads(json.dumps(routine.fiche))
+        if verbe == "mode" and len(morceaux) == 2 and morceaux[1] in MODES:
+            f["mode"], texte = morceaux[1], f"Mode : {morceaux[1]}"
+        elif verbe == "regler" and len(morceaux) >= 3 and morceaux[1] in (f.get("reglages") or {}):
+            r, brut = f["reglages"][morceaux[1]], ":".join(morceaux[2:])
+            if r.get("type") == "heure":
+                valeur = brut
+            else:
+                v = _nombre(brut.replace(",", "."))
+                if v is None or not (float(r.get("min", -1e9)) <= v <= float(r.get("max", 1e9))):
+                    return await self.noter(maintenant, routine.id, f"Réglage refusé : {r['nom']} = {brut} (hors limites)")
+                valeur = v
+            r["valeur"], texte = valeur, f"Réglage : {r['nom']} = {brut}"
+        else:
+            return
+        if verifier_fiche(f, INTERDITS):
+            return
+        self.enregistrer_fiche(f)
+        routine.fiche = f
+        await self.noter(maintenant, routine.id, f"{routine.nom} — {texte}", origine="utilisateur")
+
     async def _notifier_retrait(self, prop):
         try:
             await self.ha.appeler("persistent_notification.dismiss", {"notification_id": prop["id"]})
@@ -247,9 +348,57 @@ class Pilote:
             "tempo": self._etat(o["couleur_tempo"]),
             "delestage_en_cours": bool((self._etat("input_text.delestage_en_cours") or "").strip(" ,")),
             "jour_rouge_actif": self._etat("input_boolean.delestage_jour_rouge_actif") == "on",
+            "tempo_demain": self._etat(o["couleur_tempo_demain"]),
+            **self.modes_maison(),
+            "temperatures": self.temperatures(),
+            "pris_par_plus_prioritaire": self.pris_par_plus_prioritaire,
         }
 
+    def pris_par_plus_prioritaire(self, entite, priorite):
+        autre = self._routine(self.mem["pilotes"].get(entite, ""))
+        return bool(autre) and autre.priorite < priorite
+
+    def temperatures(self):
+        """Sondes lisibles par les fiches : extérieur, piscine, et chaque pièce (sonde Moes corrigée d'abord)."""
+        t = {}
+        for nom, ent in (("exterieur", self.opt["sonde_exterieure"]), ("piscine", self.opt["sonde_piscine"])):
+            v = _nombre(self._etat(ent))
+            if v is not None:
+                t[nom] = v
+        for piece, ents in self.sondes.items():
+            for ent in sorted(ents, key=lambda e: "moes" not in e):
+                v = _nombre(self._etat(ent))
+                if v is not None and 3 <= v <= 35 and not any(m in ent for m in ("minimale", "consigne", "cpu", "disque")):
+                    t[piece] = v
+                    break
+        return t
+
+    def modes_maison(self):
+        """Modes communs (lus par toutes les routines, publiés pour GM Home) et routines en cours."""
+        pr = self.mem["routines"].get("presence", {})
+        tels = pr.get("telephones") or {}
+        vide = None if not tels.get("coches") else tels.get("presents", 0) == 0
+        modes = set()
+        if vide is not None:
+            modes.add("vide" if vide else "occupee")
+        if pr.get("horsgel"):
+            modes.add("absence_longue")
+        if self._etat("input_boolean.mode_location") == "on":
+            modes.add("location")
+        if self._etat("input_boolean.delestage_jour_rouge_actif") == "on":
+            modes.add("jour_rouge")
+        if (self._etat("input_text.delestage_en_cours") or "").strip(" ,"):
+            modes.add("delestage")
+        en_cours = {r.id for r in self.routines if r.resume(self._mem(r)).get("en_cours")}
+        en_cours |= {"jour_rouge"} if "jour_rouge" in modes else set()
+        en_cours |= {"puissance_maximale"} if "delestage" in modes else set()
+        depuis = pr.get("_absent")
+        return {"modes": modes, "en_cours": en_cours,
+                "presence": {"vide": vide, "depuis": datetime.fromisoformat(depuis) if depuis and vide else None}}
+
     def reglages(self, routine):
+        if isinstance(routine, FicheRoutine):
+            return {"mode": routine.fiche.get("mode", "Désactivé")}
         mode = self._etat(routine.mode_entite)
         reg = {"mode": mode if mode in MODES else "Désactivé"}  # réglage absent → la routine ne fait rien
         for cle, (entite, defaut) in routine.reglages.items():
@@ -295,13 +444,13 @@ class Pilote:
                     if self.controler(routine, d["etapes"]) or self.pilote_prioritaire(routine, d["etapes"]):
                         continue
                     p = {**d, "id": self._nouvel_id(maintenant), "cree": maintenant.isoformat(timespec="seconds"),
-                         "expire": (maintenant + DUREE_PROPOSITION).isoformat(timespec="seconds")}
+                         "expire": d.get("expire") or (maintenant + DUREE_PROPOSITION).isoformat(timespec="seconds")}
                     props.append(p)
                     await self.noter(maintenant, routine.id, f"Proposé : {d['texte']}", proposition=p["id"])
                     try:
                         await self.ha.appeler("persistent_notification.create", {
                             "notification_id": p["id"], "title": f"GM Pilote : {routine.nom}",
-                            "message": f"{d['texte']}. À valider dans GM Home (valable 15 min)."})
+                            "message": f"{d['texte']}. À valider dans GM Home."})
                     except Exception:  # noqa: BLE001
                         pass
                 elif d["type"] == "retirer" and existante:
@@ -313,6 +462,12 @@ class Pilote:
                         routine.executee(d, mem, maintenant)
                 elif d["type"] == "noter":
                     await self.noter(maintenant, routine.id, d["texte"])
+                elif d["type"] == "rappeler":  # rappel pour Grégory seulement (préconisation)
+                    await self.noter(maintenant, routine.id, f"Rappel : {d['texte']}")
+                    try:
+                        await self.ha.appeler("persistent_notification.create", {"title": f"GM Pilote : {routine.nom}", "message": d["texte"]})
+                    except Exception:  # noqa: BLE001
+                        pass
         self.dernier_tour = maintenant
 
     async def publier(self, maintenant):
@@ -325,6 +480,8 @@ class Pilote:
             "dernier_tour": self.dernier_tour.isoformat(timespec="seconds") if self.dernier_tour else None,
             "routines": routines, "strategies": routines,  # « strategies » : nom de la 0.1.0, lu par GM Home 1.6.0
             "pilotes": self.mem["pilotes"],
+            "modes": sorted(self.modes_maison()["modes"]),
+            "fiches_refusees": self.fiches_refusees,
             "chocs": analyser_chocs(self.routines, self.etats, self.programmations),
             "programmations": self.programmations,
             "propositions": [{k: p[k] for k in ("id", "routine", "texte", "cree", "expire")} for p in self.mem["propositions"]],
@@ -336,6 +493,7 @@ class Pilote:
         self.etats = await self.ha.etats()
         await self.lire_decision(maintenant)
         if avec_routines:
+            await self.relever_inventaire(maintenant)
             await self.relever_programmations(maintenant)
             await self.tour(maintenant)
         self.sauver()
