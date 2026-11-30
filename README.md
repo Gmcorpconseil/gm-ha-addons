@@ -29,25 +29,31 @@ L'agent n'est exposé que sur le port 8099 du réseau local et par le tunnel Clo
 ### Tests
 `pip install aiohttp pytest pytest-aiohttp` puis `python3 -m pytest tests/` (faux Supervisor et faux Home Assistant).
 
-## GM Pilote (`gm_pilote`) — lot 5 de GM Home
-Agents de pilotage, dans Home Assistant (24 h / 24 sur le Toshiba). Calculs déterministes (`strategies.py`), boucle et
-garde-fous communs (`pilote.py`). Aucune exposition réseau : l'extension parle seulement à Home Assistant (jeton du Supervisor).
+## GM Pilote (`gm_pilote`) — moteur de routines de GM Home (lot 5)
+Dans Home Assistant (24 h / 24 sur le Toshiba). Calculs déterministes (`routines.py`), boucle, arbitrage et garde-fous
+communs (`pilote.py`). Aucune exposition réseau : l'extension parle seulement à Home Assistant (jeton du Supervisor).
 
-- **Stratégies** : chacune a un mode `Automatique` / `Me proposer` / `Désactivé` (un `input_select` dans Home Assistant,
-  réglé depuis l'engrenage de GM Home ; absent = Désactivé). En Automatique, la stratégie réglée par Grégory vaut
-  validation (règle commune 4) ; en Me proposer, une proposition valable 15 min apparaît dans GM Home (et en
-  notification Home Assistant).
-- **Chauffe-eau** (0.1.0) : marche sur le surplus solaire (export confirmé 3 min, assez pour couvrir la chauffe à
-  « import accepté » près), arrêt automatique quand l'import dépasse ce seuil 3 min (après 10 min de marche ; tout de
-  suite un jour rouge) ou quand le ballon est chaud ; le programme Tuya 22 h → 6 h reste le filet de sécurité, et
-  l'agent le remet en marche s'il est arrêté 15 min après le début des heures creuses (jamais sans eau chaude).
-  Garde-fous : démarrages par jour, 10 min d'arrêt minimal, rien pendant un délestage.
-  Réglages : `input_select.strategie_chauffe_eau`, `input_number.chauffe_eau_import_accepte` (W),
-  `input_number.chauffe_eau_demarrages_max_par_jour`.
+- **Routine** = fiche : nom, priorité, appareils qu'elle peut toucher, mode `Automatique` / `Me proposer` / `Désactivé`
+  (`input_select.strategie_<routine>`, absent = Désactivé) et réglages rangés dans Home Assistant (modifiables depuis
+  l'engrenage de GM Home). En Automatique, la routine réglée par Grégory vaut validation (règle commune 4) ; en
+  Me proposer, une proposition valable 15 min apparaît dans GM Home (et en notification Home Assistant).
+- **Un seul pilote par appareil** : priorités garde-fous > délestage > location > présence > optimisation ; une routine
+  moins prioritaire ne prend pas un appareil déjà piloté (`pilotes` publié). **Chocs possibles** entre routines (y compris
+  les délestages qui tournent en automatisations) calculés et publiés (`chocs`).
+- **Présence et absence** (0.2.0) : présence = un des téléphones cochés dans GM Home (`input_text.telephones_presence`,
+  suiveurs Wi-Fi de la Freebox). Maison vide depuis `input_number.absence_delai_minutes` (30) → photo des zones de la PAC
+  qui chauffent, consigne `input_number.temperature_absence_courte` (16 °C, minimum de la PAC) ; au-delà de
+  `input_number.absence_longue_heures` (12) → mode Absence de la PAC (hors-gel). Retour → tout remis comme avant
+  (toujours automatique ; un jour rouge en cours, après la fin du délestage). Rien en mode Location
+  (`input_boolean.mode_location`) ni si un téléphone est inconnu. Mode : `input_select.strategie_presence`.
+- **Chauffe-eau au soleil** (0.1.0) : marche sur le surplus solaire (export confirmé 3 min), arrêt automatique sur import
+  ou ballon chaud, programme Tuya 22 h → 6 h gardé en filet et garanti. Réglages : `input_select.strategie_chauffe_eau`,
+  `input_number.chauffe_eau_import_accepte`, `input_number.chauffe_eau_demarrages_max_par_jour`.
 - **Décisions de Grégory** : GM Home écrit `accepter:<id>`, `refuser:<id>` ou `annuler:<id>` dans
-  `input_text.gm_pilote_decision` ; l'agent l'applique et le vide. Refus ou annulation : la stratégie se retire 1 h.
-- **État publié** : `sensor.gm_pilote` (attributs `strategies`, `propositions`, `journal` des 30 dernières lignes).
-  Journal complet : `/data/journal.jsonl` de l'extension, et carnet de bord de Home Assistant.
-- **Garde-fous communs** : services `switch.turn_on/off` seulement, une entité par action ; jamais la serrure,
-  l'alarme ni les thermostats Moes de secours (`climate.thermostat_*`).
+  `input_text.gm_pilote_decision` ; l'agent l'applique et le vide. Refus ou annulation : la routine se retire 1 h.
+- **État publié** : `sensor.gm_pilote` (`routines`, `propositions`, `journal` des 30 dernières lignes, `pilotes`, `chocs`).
+  Journal complet : `/data/journal.jsonl`, et carnet de bord de Home Assistant.
+- **Garde-fous communs** : services `switch.turn_on/off`, `climate.set_temperature/set_hvac_mode/set_preset_mode`, une
+  entité par étape, parmi les appareils déclarés par la routine ; jamais la serrure, l'alarme ni les thermostats Moes
+  (`climate.thermostat_*`).
 - Tests : `python3 -m pytest tests/test_pilote.py`.
