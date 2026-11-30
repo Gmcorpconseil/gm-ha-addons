@@ -1,0 +1,28 @@
+name: GM Pilote
+version: "0.1.0"
+slug: gm_pilote
+description: >-
+  Agents de pilotage de GM Home (lot 5) : placent les usages décalables (chauffe-eau d'abord) sur le surplus
+  solaire et les heures creuses, avec les modes Automatique / Me proposer / Désactivé, des garde-fous et un journal.
+url: https://github.com/Gmcorpconseil/gm-ha-addons
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: application
+boot: auto
+homeassistant_api: true
+options:
+  intervalle_secondes: 30
+  chauffe_eau_interrupteur: switch.chauffe_eau_interrupteur_1
+  chauffe_eau_puissance: sensor.chauffe_eau_puissance
+  puissance_reseau: sensor.compteur_maison_puissance_totale
+  heures_creuses: binary_sensor.maison_rte_tempo_heures_creuses
+  couleur_tempo: sensor.maison_rte_tempo_couleur_actuelle
+schema:
+  intervalle_secondes: int(10,300)
+  chauffe_eau_interrupteur: str
+  chauffe_eau_puissance: str
+  puissance_reseau: str
+  heures_creuses: str
+  couleur_tempo: str
