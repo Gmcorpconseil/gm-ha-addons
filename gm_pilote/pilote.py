@@ -22,7 +22,7 @@ import atelier
 from fiches import FICHES_PAR_DEFAUT, FicheRoutine, type_appareil, verifier_fiche
 from routines import DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
@@ -45,6 +45,9 @@ DEFAUTS = {
     "tempo_changement": "sensor.maison_rte_tempo_prochaine_couleur_changement",
     "sonde_exterieure": "sensor.chauffage_sonoff_1000a9271b_temperature",
     "sonde_piscine": "sensor.tdeg_piscine_sonoff_10011feb4c_temperature",
+    "groupe_5": "sensor.groupe_5_panneaux_puissance",
+    "groupe_2": "sensor.groupe_2_panneaux_puissance",
+    "rapport_groupes": "input_number.rapport_groupe_2_groupe_5",
 }
 # Inventaire des appareils pilotables : entité, nom, pièce, étage (rendu par Home Assistant)
 MODELE_INVENTAIRE = ("{% set ns = namespace(l=[]) %}{% for s in states.climate|list + states.switch|list + states.cover|list"
@@ -483,6 +486,29 @@ class Pilote:
             return
         self.programmations = self.mem["programmations"] = programmations_observees(lignes)
 
+    async def apprendre_rapport(self, maintenant):
+        """Rapport de production groupe 2 / groupe 5 (sert à estimer la production quand un groupe ne répond plus,
+        capteur « Production solaire » de Home Assistant). Appris sur les moments où les deux groupes produisent en même
+        temps (groupe 5 > 150 W, groupe 2 > 50 W) ; chaque jour d'au moins 1 h de mesures communes ajuste le rapport de 20 %."""
+        g5, g2 = _nombre(self._etat(self.opt["groupe_5"])), _nombre(self._etat(self.opt["groupe_2"]))
+        m = self.mem.setdefault("rapport", {})
+        jour = maintenant.date().isoformat()
+        if m.get("jour") != jour:
+            if m.get("n", 0) >= 120 and m.get("s5", 0) > 0:  # 120 tours de 30 s = 1 h de mesures communes
+                actuel = _nombre(self._etat(self.opt["rapport_groupes"])) or 0.5
+                mesure = m["s2"] / m["s5"]
+                nouveau = round(min(3.0, max(0.1, 0.8 * actuel + 0.2 * mesure)), 2)
+                if abs(nouveau - actuel) >= 0.01:
+                    await self.ha.appeler("input_number.set_value", {"entity_id": self.opt["rapport_groupes"], "value": nouveau})
+                    await self.noter(maintenant, "production", f"Rapport groupe 2 / groupe 5 ajusté : {actuel:g} → {nouveau:g} "
+                                     f"(mesuré {mesure:.2f} le {m['jour']})".replace(".", ","))
+            m.clear()
+            m.update(jour=jour, n=0, s2=0.0, s5=0.0)
+        if g5 is not None and g2 is not None and g5 > 150 and g2 > 50:
+            m["n"] += 1
+            m["s5"] += g5
+            m["s2"] += g2
+
     async def tour(self, maintenant):
         obs = self.observations()
         self.erreur = None if _nombre(self._etat(self.opt["puissance_reseau"])) is not None else "compteur de la maison indisponible"
@@ -581,6 +607,7 @@ class Pilote:
         if avec_routines:
             await self.relever_inventaire(maintenant)
             await self.relever_programmations(maintenant)
+            await self.apprendre_rapport(maintenant)
             await self.tour(maintenant)
         self.sauver()
         await self.publier(maintenant)

@@ -300,3 +300,22 @@ async def test_boucle_releve_programmations(tmp_path):
     a = ha.publie["sensor.gm_pilote"][1]
     assert a["programmations"][0]["heure"] == "22:00"
     assert any(c["exterieur"] and "chauffe_eau" in c["routines"] for c in a["chocs"])
+
+
+async def test_rapport_des_groupes_appris_sur_les_mesures_communes(tmp_path):
+    ha = faux()
+    ha.e["input_number.rapport_groupe_2_groupe_5"] = {"entity_id": "input_number.rapport_groupe_2_groupe_5", "state": "0.5"}
+    p = Pilote(ha, OPT, tmp_path)
+    p.etats = await ha.etats()
+    # jour 1 : 2 h de mesures communes, groupe 2 = 0,8 × groupe 5
+    ha_e = p.etats
+    ha_e["sensor.groupe_5_panneaux_puissance"] = {"state": "1000"}; ha_e["sensor.groupe_2_panneaux_puissance"] = {"state": "800"}
+    for i in range(240):
+        await p.apprendre_rapport(MIDI + timedelta(seconds=30 * i))
+    # un seul groupe : rien n'est compté
+    ha_e["sensor.groupe_5_panneaux_puissance"] = {"state": "unavailable"}
+    await p.apprendre_rapport(MIDI + timedelta(hours=3))
+    assert p.mem["rapport"]["n"] == 240
+    await p.apprendre_rapport(MIDI + timedelta(days=1))          # changement de jour : ajustement de 20 %
+    assert ("input_number.set_value", {"entity_id": "input_number.rapport_groupe_2_groupe_5", "value": 0.56}) in ha.appels
+    assert p.mem["rapport"]["n"] == 0
