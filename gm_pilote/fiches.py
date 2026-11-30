@@ -411,7 +411,8 @@ class FicheRoutine(Routine):
     def resume(self, mem):
         return {"fiche": True, "icone": self.icone, "en_cours": bool(mem.get("actif")), "description": self.description(),
                 "reglages": self.fiche.get("reglages") or {}, "a_la_fin": self.fiche.get("a_la_fin", "remettre_comme_avant"),
-                "accords": sorted((mem.get("accords") or {}).keys())[-3:]}
+                "accords": sorted((mem.get("accords") or {}).keys())[-3:],
+                "contenu": self.fiche}  # fiche complète : l'atelier de GM Home la reprend pour la modifier
 
 
 PRECHAUFFAGE = {
