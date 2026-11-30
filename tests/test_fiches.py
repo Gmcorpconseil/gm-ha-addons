@@ -184,3 +184,10 @@ async def test_fiche_refusee_au_chargement(tmp_path):
         "faire": [{"brique": "eteindre", "appareils": {"seulement": ["lock.serrure_entree"]}}]}))
     p = Pilote(faux(), {}, tmp_path)
     assert "pirate" in p.fiches_refusees and not p._routine("pirate")
+
+
+def test_textes_en_francais():
+    r = FicheRoutine(PRECHAUFFAGE, DEFAUTS, INV)
+    assert r.description() == "consigne +1,5 °C (2 appareils)"
+    p = next(x for x in r.decider(obs(), {}, {"mode": "Me proposer"}, a(20)) if x["type"] == "proposer")
+    assert p["texte"].endswith("de 2 h à 5 h 50 — d'accord ?")

@@ -73,6 +73,16 @@ def _valeur(v, reg):
     return v
 
 
+def heure_fr(hhmm):
+    """« 05:50 » → « 5 h 50 », « 02:00 » → « 2 h »."""
+    h, m = str(hhmm).split(":")
+    return f"{int(h)} h" + (f" {m}" if m != "00" else "")
+
+
+def nombre_fr(v, signe=False):
+    return (f"{float(v):+g}" if signe else f"{float(v):g}").replace(".", ",")
+
+
 def _minutes(hhmm):
     h, m = str(hhmm).split(":")
     return int(h) * 60 + int(m)
@@ -334,8 +344,8 @@ class FicheRoutine(Routine):
         if (mode == "Me proposer" and horaire and debut_plage and debut_plage - maintenant <= ANTICIPATION
                 and not (mem.get("accords") or {}).get(occ) and occ not in (mem.get("refus") or [])
                 and self.situation(obs, mem, reg, maintenant, sans_horaire=True)):
-            d.append(self._decision(mode, f"plan_{occ}", f"{self.nom} : {self.description()}, de {_valeur(horaire['de'], reg)} à "
-                                    f"{_valeur(horaire['a'], reg)} — d'accord ?", [], None, occ=occ, expire=debut_plage.isoformat()))
+            d.append(self._decision(mode, f"plan_{occ}", f"{self.nom} : {self.description()}, de {heure_fr(_valeur(horaire['de'], reg))} à "
+                                    f"{heure_fr(_valeur(horaire['a'], reg))} — d'accord ?", [], None, occ=occ, expire=debut_plage.isoformat()))
         else:
             d += self._retirer(f"plan_{occ}")
         return d
@@ -347,7 +357,7 @@ class FicheRoutine(Routine):
         for a in self.fiche.get("faire") or []:
             n = len(resoudre(a.get("appareils"), self.inventaire))
             if a["brique"] == "consigne":
-                v = f"{float(_valeur(a['ecart'], reg)):+g} °C" if "ecart" in a else f"{_valeur(a.get('valeur'), reg)} °C"
+                v = f"{nombre_fr(_valeur(a['ecart'], reg), True)} °C" if "ecart" in a else f"{nombre_fr(_valeur(a.get('valeur'), reg))} °C"
                 morceaux.append(f"consigne {v} ({n} appareil{'s' if n > 1 else ''})")
             else:
                 morceaux.append(f"{noms[a['brique']]} ({n})" if a["brique"] != "rappeler" else "rappel")
