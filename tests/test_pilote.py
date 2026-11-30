@@ -285,7 +285,8 @@ def test_programmations_observees_et_chocs():
     prog = [{"entite": "switch.chauffe_eau_interrupteur_1", "nom": "Chauffe-eau", "etat": "on", "heure": "22:00", "jours": 7}]
     chocs = analyser_chocs([ChauffeEau(DEFAUTS)], {}, prog)
     c = next(c for c in chocs if "chauffe_eau" in c["routines"] and c["exterieur"])
-    assert c["gagnant"] is None and c["noms"][1] == "Programmation « Chauffe-eau »"
+    assert c["gagnant"] is None and c["noms"][1] == "Programmation « Chauffe-eau »" and c["prevu"]   # filet Tuya voulu
+    assert not analyser_chocs([Presence(DEFAUTS)], {}, [{**prog[0], "entite": "climate.maison_room_0_climatisation"}])[-1]["prevu"]
     assert next(c for c in chocs if "jour_rouge" in c["routines"] and c["exterieur"])["gagnant"] is None
 
 

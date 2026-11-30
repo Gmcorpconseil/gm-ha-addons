@@ -61,6 +61,10 @@ class Routine:
     def appareils(self) -> list:
         return []
 
+    def programmations_prevues(self) -> list:
+        """Appareils dont la programmation de l'appli du fabricant est voulue à côté de la routine (filet de sécurité)."""
+        return []
+
     def _decision(self, mode, cle, texte, etapes, inverse=None, auto=False, **plus):
         return {"type": "agir" if auto or mode == "Automatique" else "proposer", "routine": self.id, "cle": cle,
                 "texte": texte, "etapes": etapes, "inverse": inverse, **plus}
@@ -111,6 +115,10 @@ class ChauffeEau(Routine):
     MARGE_W = 200
 
     def appareils(self):
+        return [self.opt["chauffe_eau_interrupteur"]]
+
+    def programmations_prevues(self):
+        """Le programme Tuya 22 h → 6 h reste voulu : c'est le filet « jamais sans eau chaude »."""
         return [self.opt["chauffe_eau_interrupteur"]]
 
     def observer(self, obs):
@@ -384,7 +392,8 @@ def programmations_observees(lignes, jours_min=3) -> list:
 def analyser_chocs(routines, etats, programmations=()) -> list:
     """Chocs possibles : deux pilotes pour le même appareil. Le plus prioritaire l'emporte ; à égalité, ou face à une
     programmation extérieure (sans priorité connue), le choc est « à trancher »."""
-    fiches = [{"id": r.id, "nom": r.nom, "priorite": r.priorite, "appareils": r.appareils()} for r in routines] + externes(etats)
+    fiches = [{"id": r.id, "nom": r.nom, "priorite": r.priorite, "appareils": r.appareils(), "prevues": r.programmations_prevues()}
+              for r in routines] + externes(etats)
     par_appareil = {}
     for p in programmations:
         par_appareil.setdefault(p["entite"], {"id": f"programmation:{p['entite']}", "nom": f"Programmation « {p['nom']} »",
@@ -398,8 +407,10 @@ def analyser_chocs(routines, etats, programmations=()) -> list:
                 continue
             pa, pb = a["priorite"], b["priorite"]
             gagnant = None if pa is None or pb is None else a if pa < pb else b if pb < pa else None
+            prevu = (b.get("exterieure") and set(communs) <= set(a.get("prevues", []))) or \
+                    (a.get("exterieure") and set(communs) <= set(b.get("prevues", [])))
             chocs.append({"routines": [a["id"], b["id"]], "noms": [a["nom"], b["nom"]], "appareils": communs,
-                          "gagnant": gagnant["id"] if gagnant else None,
+                          "gagnant": gagnant["id"] if gagnant else None, "prevu": bool(prevu),
                           "exterieur": bool(a.get("exterieure") or b.get("exterieure"))})
     return chocs
 
