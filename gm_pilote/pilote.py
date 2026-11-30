@@ -41,6 +41,7 @@ DEFAUTS = {
                   "climate.maison_room_2_climatisation", "climate.maison_room_3_climatisation"],
     "pac_absence": "switch.maison_hub_cozytouch_absence",
     "couleur_tempo_demain": "sensor.maison_rte_tempo_prochaine_couleur",
+    "tempo_changement": "sensor.maison_rte_tempo_prochaine_couleur_changement",
     "sonde_exterieure": "sensor.chauffage_sonoff_1000a9271b_temperature",
     "sonde_piscine": "sensor.tdeg_piscine_sonoff_10011feb4c_temperature",
 }
@@ -101,7 +102,6 @@ class Pilote:
         self.ha, self.opt, self.dossier = ha, {**DEFAUTS, **options}, dossier
         self.inventaire, self.sondes, self.inventaire_le = {}, {}, None
         self.fiches_refusees = {}
-        self.routines = creer_routines(self.opt) + self.charger_fiches()
         self.fichier_memoire = dossier / "memoire.json"
         self.fichier_journal = dossier / "journal.jsonl"
         try:
@@ -112,7 +112,8 @@ class Pilote:
             self.mem["routines"] = self.mem.pop("strategies")
         for cle, defaut in (("routines", {}), ("propositions", []), ("compteur", 0), ("pilotes", {})):
             self.mem.setdefault(cle, defaut)
-        self.etats, self.dernier_tour, self.erreur = {}, None, None
+        self.routines = creer_routines(self.opt) + self.charger_fiches()
+        self.etats, self.dernier_tour, self.erreur, self.maintenant = {}, None, None, None
         self.programmations, self.programmations_le = self.mem.get("programmations", []), None
 
     # ---------- fiches ----------
@@ -123,10 +124,13 @@ class Pilote:
     def charger_fiches(self) -> list:
         """Fiches de /data/routines/*.json (créées au premier démarrage avec les fiches par défaut)."""
         d = self.dossier_fiches
-        if not d.exists():
-            d.mkdir(parents=True, exist_ok=True)
-            for f in FICHES_PAR_DEFAUT:
-                (d / f"{f['id']}.json").write_text(json.dumps(f, ensure_ascii=False, indent=1))
+        d.mkdir(parents=True, exist_ok=True)
+        installees = self.mem.setdefault("fiches_installees", [])
+        for f in FICHES_PAR_DEFAUT:  # une fiche par défaut supprimée par Grégory n'est jamais réinstallée
+            if f["id"] not in installees:
+                if not (d / f"{f['id']}.json").exists():
+                    (d / f"{f['id']}.json").write_text(json.dumps(f, ensure_ascii=False, indent=1))
+                installees.append(f["id"])
         res, self.fiches_refusees = [], {}
         for chemin in sorted(d.glob("*.json")):
             try:
@@ -254,8 +258,17 @@ class Pilote:
             self._apres_service(e["service"], e["entite"], donnees)
         self._pilotes(routine, d)
         routine.executee(d, self._mem(routine), maintenant)
+        await self.refleter_indicateur(routine, d)
         return await self.noter(maintenant, routine.id, d["texte"], origine=origine, etapes=etapes,
                                 inverse=d.get("inverse"), cle=d.get("cle"), proposition=proposition)
+
+    async def refleter_indicateur(self, routine, d):
+        """Une fiche peut tenir un indicateur à jour (ex. « jour rouge actif ») : allumé au début, éteint à la fin."""
+        ind = isinstance(routine, FicheRoutine) and routine.fiche.get("indicateur")
+        if ind and d.get("cle") in ("debut", "fin"):
+            service = "input_boolean.turn_on" if d["cle"] == "debut" else "input_boolean.turn_off"
+            await self.ha.appeler(service, {"entity_id": ind})
+            self.etats.setdefault(ind, {})["state"] = "on" if d["cle"] == "debut" else "off"
 
     def _pilotes(self, routine, d):
         for ent in d.get("prendre") or []:
@@ -345,7 +358,7 @@ class Pilote:
         return {
             "etats": self.etats,
             "heures_creuses": self._etat(o["heures_creuses"]) == "on",
-            "tempo": self._etat(o["couleur_tempo"]),
+            "tempo": self.couleur_du_jour(),
             "delestage_en_cours": bool((self._etat("input_text.delestage_en_cours") or "").strip(" ,")),
             "jour_rouge_actif": self._etat("input_boolean.delestage_jour_rouge_actif") == "on",
             "tempo_demain": self._etat(o["couleur_tempo_demain"]),
@@ -353,6 +366,17 @@ class Pilote:
             "temperatures": self.temperatures(),
             "pris_par_plus_prioritaire": self.pris_par_plus_prioritaire,
         }
+
+    def couleur_du_jour(self):
+        """Couleur Tempo du jour en cours : dès l'heure de changement passée, la couleur annoncée la veille (le capteur
+        « couleur actuelle » de RTE peut se mettre à jour quelques minutes après 6 h)."""
+        chg, maintenant = self._etat(self.opt["tempo_changement"]), self.maintenant or datetime.now(FUSEAU)
+        try:
+            if chg and datetime.fromisoformat(chg) <= maintenant:
+                return self._etat(self.opt["couleur_tempo_demain"])
+        except ValueError:
+            pass
+        return self._etat(self.opt["couleur_tempo"])
 
     def pris_par_plus_prioritaire(self, entite, priorite):
         autre = self._routine(self.mem["pilotes"].get(entite, ""))
@@ -460,6 +484,7 @@ class Pilote:
                     self._pilotes(routine, d)
                     if d.get("cle"):
                         routine.executee(d, mem, maintenant)
+                        await self.refleter_indicateur(routine, d)
                 elif d["type"] == "noter":
                     await self.noter(maintenant, routine.id, d["texte"])
                 elif d["type"] == "rappeler":  # rappel pour Grégory seulement (préconisation)
@@ -482,7 +507,8 @@ class Pilote:
             "pilotes": self.mem["pilotes"],
             "modes": sorted(self.modes_maison()["modes"]),
             "fiches_refusees": self.fiches_refusees,
-            "chocs": analyser_chocs(self.routines, self.etats, self.programmations),
+            "chocs": analyser_chocs(self.routines, self.etats, self.programmations,
+                                    remplacees={r.id for r in self.routines if isinstance(r, FicheRoutine) and r.fiche.get("mode") != "Désactivé"}),
             "programmations": self.programmations,
             "propositions": [{k: p[k] for k in ("id", "routine", "texte", "cree", "expire")} for p in self.mem["propositions"]],
             "journal": [{"id": x.get("id"), "le": x.get("le"), "routine": x.get("routine") or x.get("strategie"), "texte": x.get("texte"),
@@ -490,6 +516,7 @@ class Pilote:
         })
 
     async def cycle(self, maintenant, avec_routines=True):
+        self.maintenant = maintenant
         self.etats = await self.ha.etats()
         await self.lire_decision(maintenant)
         if avec_routines:

@@ -389,11 +389,14 @@ def programmations_observees(lignes, jours_min=3) -> list:
     return sorted(res, key=lambda p: (p["nom"], p["heure"]))
 
 
-def analyser_chocs(routines, etats, programmations=()) -> list:
+def analyser_chocs(routines, etats, programmations=(), remplacees=frozenset()) -> list:
     """Chocs possibles : deux pilotes pour le même appareil. Le plus prioritaire l'emporte ; à égalité, ou face à une
     programmation extérieure (sans priorité connue), le choc est « à trancher »."""
+    # Une automatisation reprise par une fiche en service n'est plus comptée (sinon elle se heurterait à sa propre fiche) ;
+    # une fiche désactivée n'est pas un pilote.
+    actives = [r for r in routines if not (getattr(r, "fiche", None) and r.fiche.get("mode") == "Désactivé")]
     fiches = [{"id": r.id, "nom": r.nom, "priorite": r.priorite, "appareils": r.appareils(), "prevues": r.programmations_prevues()}
-              for r in routines] + externes(etats)
+              for r in actives] + [x for x in externes(etats) if x["id"] not in remplacees]
     par_appareil = {}
     for p in programmations:
         par_appareil.setdefault(p["entite"], {"id": f"programmation:{p['entite']}", "nom": f"Programmation « {p['nom']} »",

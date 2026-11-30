@@ -156,6 +156,8 @@ def verifier_fiche(f: dict, interdits=()) -> list:
             r.append("faire : appareil interdit (serrure, alarme, thermostats de secours)")
     if not f.get("faire"):
         r.append("faire : au moins une action")
+    if f.get("indicateur") and not re.match(r"^input_boolean\.[a-z0-9_]+$", str(f["indicateur"])):
+        r.append("indicateur : un input_boolean attendu")
     return r
 
 
@@ -245,6 +247,8 @@ class FicheRoutine(Routine):
                 photo.setdefault(ent, {"state": st, "temperature": at.get("temperature"), "preset_mode": at.get("preset_mode"),
                                        "current_position": at.get("current_position")})
                 b = a["brique"]
+                if (b in ("eteindre", "arreter_chauffage") and st == "off") or (b == "allumer" and st == "on"):
+                    continue  # déjà dans l'état voulu : ni action, ni photo (rien à remettre)
                 if b in ("allumer", "eteindre") and d in ("switch", "light"):
                     etapes.append({"service": f"{d}.turn_{'on' if b == 'allumer' else 'off'}", "entite": ent})
                 elif b == "arreter_chauffage":
@@ -275,6 +279,24 @@ class FicheRoutine(Routine):
                         etapes.append({"service": "cover.open_cover" if a.get("action") == "ouvrir" else "cover.close_cover", "entite": ent})
         touches = {x["entite"] for x in etapes}
         return etapes, {k: v for k, v in photo.items() if k in touches}, rappels
+
+    def _garde_fou(self, obs, mem, reg):
+        """Pendant la situation : une pièce plus froide que la température minimale est remise en chauffe (minimum + 1 °C)."""
+        mini = _nombre(_valeur((self.fiche.get("garde_fous") or {}).get("temperature_minimale"), reg))
+        if mini is None:
+            return []
+        e, etapes, pieces = obs["etats"], [], []
+        for ent in mem.get("photo") or {}:
+            piece = (self.inventaire.get(ent) or {}).get("piece")
+            t = (obs.get("temperatures") or {}).get(piece)
+            if ent.startswith("climate.") and (e.get(ent) or {}).get("state") == "off" and t is not None and t < mini:
+                etapes += [{"service": "climate.set_hvac_mode", "entite": ent, "donnees": {"hvac_mode": "heat"}},
+                           {"service": "climate.set_temperature", "entite": ent, "donnees": {"temperature": mini + 1}}]
+                pieces.append(f"{piece} {nombre_fr(t)} °C")
+        if not etapes:
+            return []
+        return [self._decision("Automatique", "garde_fou", f"{self.nom} : garde-fou, remis en chauffe à {nombre_fr(mini + 1)} °C ({', '.join(pieces)})",
+                               etapes, None, auto=True)]
 
     @staticmethod
     def restaurer(photo):
@@ -312,7 +334,7 @@ class FicheRoutine(Routine):
             duree_max = _nombre(_valeur(gf.get("duree_maximale_h"), reg))
             depasse = duree_max and maintenant - _date(mem, "debut") > timedelta(hours=duree_max)
             if dans and mode != "Désactivé" and not depasse:
-                return d
+                return d + self._garde_fou(obs, mem, reg)
             if self.fiche.get("a_la_fin", "remettre_comme_avant") == "rien":
                 return [{"type": "liberer", "routine": self.id, "cle": "fin", "liberer": list(mem.get("photo") or {})}]
             if bloque:
@@ -408,4 +430,17 @@ PRECHAUFFAGE = {
     "garde_fous": {"consigne_maximale": 23},
     "creee_le": "2026-11-30T15:00:00+01:00", "creee_par": "gregory", "source": "docs/FICHES_ROUTINES.md",
 }
-FICHES_PAR_DEFAUT = [PRECHAUFFAGE]
+JOUR_ROUGE = {
+    "id": "jour_rouge", "nom": "Jour rouge", "icone": "🔴", "niveau": "delestage",
+    "mode": "Désactivé",  # activée à la bascule (l'automatisation Home Assistant « delestage_jour_rouge » est alors coupée)
+    "reglages": {"temperature_minimale": {"nom": "Température minimale", "valeur": 15, "unite": "°C", "min": 10, "max": 19, "pas": 0.5}},
+    "quand": [{"brique": "tempo", "jour": "aujourdhui", "couleur": "Rouge", "periode": "heures_pleines"}],
+    "seulement_si": [{"brique": "location", "active": False}],
+    "faire": [{"brique": "arreter_chauffage", "appareils": {"type": "chauffage"}},
+              {"brique": "eteindre", "appareils": {"seulement": ["switch.chauffage_sonoff_1000a9271b"]}}],
+    "a_la_fin": "remettre_comme_avant",
+    "garde_fous": {"temperature_minimale": "{temperature_minimale}"},
+    "indicateur": "input_boolean.delestage_jour_rouge_actif",
+    "creee_le": "2026-11-30T17:00:00+01:00", "creee_par": "gregory", "source": "automatisation delestage_jour_rouge (29/11/2026)",
+}
+FICHES_PAR_DEFAUT = [PRECHAUFFAGE, JOUR_ROUGE]

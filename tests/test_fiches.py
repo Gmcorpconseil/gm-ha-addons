@@ -134,6 +134,10 @@ class FauxHA:
             self.e[ent]["state"] = donnees["value"]
         elif service == "climate.set_temperature":
             self.e[ent]["attributes"]["temperature"] = donnees["temperature"]
+        elif service.endswith((".turn_on", ".turn_off")) and ent in self.e:
+            self.e[ent]["state"] = "on" if service.endswith("_on") else "off"
+        elif service == "climate.set_hvac_mode":
+            self.e[ent]["state"] = donnees["hvac_mode"]
 
     async def carnet(self, debut, fin):
         return []
@@ -191,3 +195,77 @@ def test_textes_en_francais():
     assert r.description() == "consigne +1,5 °C (2 appareils)"
     p = next(x for x in r.decider(obs(), {}, {"mode": "Me proposer"}, a(20)) if x["type"] == "proposer")
     assert p["texte"].endswith("de 2 h à 5 h 50 — d'accord ?")
+
+
+# ---------------------------------------------------------------- Jour rouge (reprise de l'automatisation du 29/11)
+from fiches import JOUR_ROUGE  # noqa: E402
+
+INV_ROUGE = {**INV, "switch.chauffage_sonoff_1000a9271b": {"nom": "PAC piscine", "piece": "Piscine", "etage": None, "type": "piscine"}}
+
+
+def etats_rouge(pac="heat", apolline="heat", ninon="on", piscine="on"):
+    return {"climate.maison_room_0_climatisation": {"state": pac, "attributes": {"temperature": 20, "preset_mode": "prog"}},
+            "climate.maison_room_3_climatisation": {"state": "off", "attributes": {"temperature": None, "preset_mode": "none"}},
+            "climate.chambre_apolline": {"state": apolline, "attributes": {"temperature": 19, "preset_mode": None}},
+            "switch.radiateur_ninon": {"state": ninon}, "switch.chauffage_sonoff_1000a9271b": {"state": piscine},
+            "input_boolean.mode_location": {"state": "off"}}
+
+
+def obs_rouge(tempo="Rouge", hc=False, temperatures=None, **k):
+    return {"etats": etats_rouge(**k), "tempo": tempo, "tempo_demain": "Blanc", "heures_creuses": hc, "jour_rouge_actif": False,
+            "delestage_en_cours": False, "presence": {"vide": False}, "modes": set(), "en_cours": set(), "temperatures": temperatures or {}}
+
+
+def test_jour_rouge_coupe_a_6_h_garde_fou_puis_remet_a_22_h():
+    r, mem, reg = FicheRoutine({**JOUR_ROUGE, "mode": "Automatique"}, DEFAUTS, INV_ROUGE), {}, {"mode": "Automatique"}
+    assert verifier_fiche(JOUR_ROUGE, INTERDITS) == [] and JOUR_ROUGE["mode"] == "Désactivé"   # installée désactivée
+    assert not [x for x in r.decider(obs_rouge(hc=True), mem, reg, a(5, 59, 3)) if x["type"] == "agir"]   # encore en heures creuses
+    d = r.decider(obs_rouge(), mem, reg, a(6, 0, 3))
+    x = next(x for x in d if x.get("cle") == "debut")
+    services = {(e["service"], e["entite"]) for e in x["etapes"]}
+    assert services == {("climate.set_hvac_mode", "climate.maison_room_0_climatisation"), ("climate.set_hvac_mode", "climate.chambre_apolline"),
+                        ("switch.turn_off", "switch.radiateur_ninon"), ("switch.turn_off", "switch.chauffage_sonoff_1000a9271b")}
+    assert "switch.chauffe_eau_interrupteur_1" not in str(x)          # le chauffe-eau n'est plus touché (cause du souci de 22 h)
+    r.executee(x, mem, a(6, 0, 3))
+    # garde-fou : la chambre descend à 14,5 °C → remise en chauffe à 16 °C
+    d = r.decider(obs_rouge(pac="off", apolline="off", ninon="off", piscine="off", temperatures={"Chambre": 14.5, "Chambre Apolline": 17}), mem, reg, a(9, 0, 3))
+    g = next(x for x in d if x.get("cle") == "garde_fou")
+    assert g["etapes"] == [{"service": "climate.set_hvac_mode", "entite": "climate.maison_room_0_climatisation", "donnees": {"hvac_mode": "heat"}},
+                           {"service": "climate.set_temperature", "entite": "climate.maison_room_0_climatisation", "donnees": {"temperature": 16}}]
+    # 22 h (heures creuses) : tout est remis comme le matin, chaque appareil à son état d'avant
+    d = r.decider(obs_rouge(hc=True, pac="off", apolline="off", ninon="off", piscine="off"), mem, reg, a(22, 0, 3))
+    f = next(x for x in d if x.get("cle") == "fin")
+    assert {"service": "switch.turn_on", "entite": "switch.radiateur_ninon"} in f["etapes"]
+    assert {"service": "climate.set_preset_mode", "entite": "climate.maison_room_0_climatisation", "donnees": {"preset_mode": "prog"}} in f["etapes"]
+
+
+def test_jour_rouge_rien_en_location_ni_un_jour_blanc():
+    r, reg = FicheRoutine({**JOUR_ROUGE, "mode": "Automatique"}, DEFAUTS, INV_ROUGE), {"mode": "Automatique"}
+    assert not [x for x in r.decider(obs_rouge(tempo="Blanc"), {}, reg, a(9, 0, 3)) if x["type"] == "agir"]
+    o = obs_rouge(); o["etats"]["input_boolean.mode_location"]["state"] = "on"
+    assert not [x for x in r.decider(o, {}, reg, a(9, 0, 3)) if x["type"] == "agir"]
+
+
+async def test_bascule_indicateur_couleur_du_jour_et_chocs(tmp_path):
+    ha = faux()
+    ha.e.update({k: {"entity_id": k, **v} for k, v in etats_rouge().items()})
+    ha.e["input_boolean.delestage_jour_rouge_actif"] = {"entity_id": "input_boolean.delestage_jour_rouge_actif", "state": "off"}
+    ha.e["binary_sensor.maison_rte_tempo_heures_creuses"]["state"] = "off"
+    # 6 h 01 : le capteur « couleur actuelle » dit encore Blanc, mais le changement de jour est passé → Rouge
+    ha.e["sensor.maison_rte_tempo_couleur_actuelle"]["state"] = "Blanc"
+    ha.e["sensor.maison_rte_tempo_prochaine_couleur_changement"] = {"entity_id": "x", "state": a(6, 0, 3).isoformat()}
+    p = Pilote(ha, {}, tmp_path)
+    p.inventaire.update(INV_ROUGE); p.inventaire_le = a(6, 0, 3)
+    assert (tmp_path / "routines" / "jour_rouge.json").exists()
+    await p.cycle(a(6, 1, 3))
+    assert ha.e["switch.radiateur_ninon"]["state"] == "on"                    # fiche désactivée : l'automatisation pilote encore
+    assert any("jour_rouge" in c["routines"] for c in ha.publie["sensor.gm_pilote"][1]["chocs"])
+    ha.e["input_text.gm_pilote_decision"]["state"] = "mode:jour_rouge:Automatique"   # la bascule
+    await p.cycle(a(6, 2, 3), avec_routines=False)
+    await p.cycle(a(6, 3, 3))
+    assert ha.e["input_boolean.delestage_jour_rouge_actif"]["state"] == "on"   # indicateur lu par les autres routines et GM Home
+    assert ("switch.turn_off", {"entity_id": "switch.radiateur_ninon"}) in ha.appels
+    att = ha.publie["sensor.gm_pilote"][1]
+    paires = [tuple(sorted(c["routines"])) for c in att["chocs"] if "jour_rouge" in c["routines"]]
+    assert "jour_rouge" in att["modes"] and len(paires) == len(set(paires))   # plus de doublon fiche + automatisation
+    assert all(c["gagnant"] == "jour_rouge" for c in att["chocs"] if set(c["routines"]) == {"presence", "jour_rouge"})
