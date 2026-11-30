@@ -18,10 +18,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import atelier
 from fiches import FICHES_PAR_DEFAUT, FicheRoutine, type_appareil, verifier_fiche
 from routines import DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
@@ -86,6 +87,44 @@ class HomeAssistant:
             r.raise_for_status()
             return await r.json()
 
+    async def historique(self, entites, debut: datetime, fin: datetime) -> dict:
+        """{entité: [(date, état), …]} triés, sur la période (états minimaux, sans attributs)."""
+        if not entites:
+            return {}
+        params = {"filter_entity_id": ",".join(entites), "end_time": fin.isoformat(), "minimal_response": "", "no_attributes": ""}
+        async with self.session.get(f"{self.url}/history/period/{debut.isoformat()}", headers=self.entetes, params=params) as r:
+            r.raise_for_status()
+            series = await r.json()
+        res = {}
+        for serie in series:
+            if not serie:
+                continue
+            ent = serie[0]["entity_id"]
+            res[ent] = sorted((datetime.fromisoformat(x.get("last_changed") or x["last_updated"]), x["state"]) for x in serie)
+        return res
+
+    async def ecouter(self, rappel, evenement="gm_pilote_fiche"):
+        """Écoute un événement de Home Assistant (canal WebSocket du Supervisor) ; reconnexion automatique."""
+        url = self.url.replace("http", "ws", 1).rsplit("/api", 1)[0] + "/websocket"
+        jeton = self.entetes["Authorization"].split(" ", 1)[1]
+        while True:
+            try:
+                async with self.session.ws_connect(url, heartbeat=30) as ws:
+                    await ws.receive_json()
+                    await ws.send_json({"type": "auth", "access_token": jeton})
+                    if (await ws.receive_json()).get("type") != "auth_ok":
+                        raise RuntimeError("authentification WebSocket refusée")
+                    await ws.send_json({"id": 1, "type": "subscribe_events", "event_type": evenement})
+                    async for m in ws:
+                        d = json.loads(m.data) if m.type.name == "TEXT" else {}
+                        if d.get("type") == "event":
+                            rappel(d["event"].get("data") or {})
+            except asyncio.CancelledError:
+                raise
+            except Exception as err:  # noqa: BLE001
+                log.warning("écoute des demandes de fiche interrompue (%s), reprise dans 10 s", err)
+            await asyncio.sleep(10)
+
     async def rendre(self, modele: str) -> str:
         async with self.session.post(f"{self.url}/template", headers=self.entetes, json={"template": modele}) as r:
             r.raise_for_status()
@@ -114,6 +153,8 @@ class Pilote:
             self.mem.setdefault(cle, defaut)
         self.routines = creer_routines(self.opt) + self.charger_fiches()
         self.etats, self.dernier_tour, self.erreur, self.maintenant = {}, None, None, None
+        self.demandes_fiche = []          # demandes de l'atelier reçues par l'événement gm_pilote_fiche
+        self.mem.setdefault("demandes", [])
         self.programmations, self.programmations_le = self.mem.get("programmations", []), None
 
     # ---------- fiches ----------
@@ -506,6 +547,8 @@ class Pilote:
             "routines": routines, "strategies": routines,  # « strategies » : nom de la 0.1.0, lu par GM Home 1.6.0
             "pilotes": self.mem["pilotes"],
             "modes": sorted(self.modes_maison()["modes"]),
+            "demandes": self.mem["demandes"],
+            "inventaire": {e: [i["nom"], i["type"], i["piece"], i["etage"]] for e, i in sorted(self.inventaire.items())},
             "fiches_refusees": self.fiches_refusees,
             "chocs": analyser_chocs(self.routines, self.etats, self.programmations,
                                     remplacees={r.id for r in self.routines if isinstance(r, FicheRoutine) and r.fiche.get("mode") != "Désactivé"}),
@@ -515,10 +558,26 @@ class Pilote:
                          "origine": x.get("origine"), "inverse": bool(x.get("inverse")), "annule": x.get("annule")} for x in self.journal()],
         })
 
+    def recevoir_demande(self, donnees):
+        if len(self.demandes_fiche) < 20:
+            self.demandes_fiche.append(donnees)
+
+    async def traiter_demandes(self, maintenant):
+        while self.demandes_fiche:
+            donnees = self.demandes_fiche.pop(0)
+            try:
+                res = await atelier.traiter(self, maintenant, donnees)
+            except Exception as err:  # noqa: BLE001
+                log.exception("demande de fiche en échec")
+                res = {"demande": str(donnees.get("demande") or ""), "ok": False, "raisons": [f"erreur : {err}"]}
+            self.mem["demandes"] = (self.mem["demandes"] + [res])[-5:]
+
     async def cycle(self, maintenant, avec_routines=True):
         self.maintenant = maintenant
         self.etats = await self.ha.etats()
         await self.lire_decision(maintenant)
+        await self.relever_inventaire(maintenant)
+        await self.traiter_demandes(maintenant)
         if avec_routines:
             await self.relever_inventaire(maintenant)
             await self.relever_programmations(maintenant)
@@ -535,7 +594,9 @@ async def principal():
         options = {}
     log.info("GM Pilote %s démarré", VERSION)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
-        pilote = Pilote(HomeAssistant(session), options)
+        ha = HomeAssistant(session)
+        pilote = Pilote(ha, options)
+        asyncio.create_task(ha.ecouter(pilote.recevoir_demande))
         prochain = datetime.now(FUSEAU)
         while True:
             maintenant = datetime.now(FUSEAU)
