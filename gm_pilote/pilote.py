@@ -22,7 +22,7 @@ import atelier
 from fiches import FICHES_PAR_DEFAUT, FicheRoutine, type_appareil, verifier_fiche
 from routines import compagnon_prog, DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
@@ -49,7 +49,17 @@ DEFAUTS = {
     "groupe_2": "sensor.groupe_2_panneaux_puissance",
     "rapport_groupes": "input_number.rapport_groupe_2_groupe_5",
     "duree_derogation": "input_number.duree_derogation_pac",
+    # Nettoyage de l'historique de Home Assistant chaque nuit (avant la sauvegarde de 4 h 45) : pas d'intérêt à garder
+    # longtemps l'état détaillé de la PAC ni celui de GM Pilote (décision de Grégory, 01/12/2026). Statistiques à long
+    # terme (énergie) non touchées.
+    "nettoyage_heure": "03:30",
+    "nettoyage": [
+        {"globs": "climate.maison_room_*,sensor.maison_room_*,number.maison_room_*,switch.maison_room_*,binary_sensor.maison_room_*,"
+                  "datetime.maison_hub_*,sensor.maison_hub_*,number.maison_hub_*,switch.maison_hub_*", "jours": 3},
+        {"globs": "sensor.gm_pilote", "jours": 2},
+    ],
 }
+BATTEMENT = timedelta(minutes=10)  # état republié au moins toutes les 10 min (signe de vie), sinon seulement s'il change
 # Inventaire des appareils pilotables : entité, nom, pièce, étage (rendu par Home Assistant)
 MODELE_INVENTAIRE = ("{% set ns = namespace(l=[]) %}{% for s in states.climate|list + states.switch|list + states.cover|list"
                      " + states.light|list + states.water_heater|list + states.sensor|selectattr('attributes.device_class',"
@@ -157,7 +167,8 @@ class Pilote:
             self.mem.setdefault(cle, defaut)
         self.routines = creer_routines(self.opt) + self.charger_fiches()
         self.etats, self.dernier_tour, self.erreur, self.maintenant = {}, None, None, None
-        self.demandes_fiche = []          # demandes de l'atelier reçues par l'événement gm_pilote_fiche
+        self.demandes_fiche = []
+        self._publie, self._publie_etat, self._publie_le = None, None, None          # demandes de l'atelier reçues par l'événement gm_pilote_fiche
         self.mem.setdefault("demandes", [])
         self.programmations, self.programmations_le = self.mem.get("programmations", []), None
 
@@ -507,6 +518,24 @@ class Pilote:
                 self.etats.setdefault(n, {})["state"] = str(v)
                 await self.noter(maintenant, "pac", f"Durée de dérogation de la PAC : {actuel:g} h → {v:g} h ({(self.etats.get(z) or {}).get('attributes', {}).get('friendly_name') or z})")
 
+    async def nettoyer(self, maintenant):
+        """Chaque nuit à l'heure réglée : historique détaillé de la PAC et de GM Pilote purgé au-delà de N jours."""
+        h, m = (int(x) for x in str(self.opt.get("nettoyage_heure", "03:30")).split(":"))
+        jour = maintenant.date().isoformat()
+        if self.mem.get("nettoye_le") == jour or (maintenant.hour, maintenant.minute) < (h, m):
+            return
+        self.mem["nettoye_le"] = jour
+        for regle in self.opt.get("nettoyage") or []:
+            globs = [g.strip() for g in str(regle.get("globs", "")).split(",") if g.strip()]
+            if not globs:
+                continue
+            try:
+                await self.ha.appeler("recorder.purge_entities", {"entity_globs": globs, "keep_days": int(regle.get("jours", 3))})
+            except Exception as err:  # noqa: BLE001
+                log.warning("nettoyage impossible : %s", err)
+                continue
+            await self.noter(maintenant, "nettoyage", f"Historique nettoyé (gardé {int(regle.get('jours', 3))} j) : {', '.join(globs)[:120]}")
+
     async def apprendre_rapport(self, maintenant):
         """Rapport de production groupe 2 / groupe 5 (sert à estimer la production quand un groupe ne répond plus,
         capteur « Production solaire » de Home Assistant). Appris sur les moments où les deux groupes produisent en même
@@ -588,10 +617,10 @@ class Pilote:
         for r in self.routines:
             routines[r.id] = {"nom": r.nom, "mode": self.reglages(r)["mode"], "priorite": r.priorite, "niveau": r.niveau,
                               "appareils": r.appareils(), **r.resume(self._mem(r))}
-        await self.ha.publier(ENTITE_ETAT, "erreur" if self.erreur else "ok", {
+        attributs = {
             "friendly_name": "GM Pilote", "icon": "mdi:robot", "version": VERSION, "erreur": self.erreur,
             "dernier_tour": self.dernier_tour.isoformat(timespec="seconds") if self.dernier_tour else None,
-            "routines": routines, "strategies": routines,  # « strategies » : nom de la 0.1.0, lu par GM Home 1.6.0
+            "routines": routines,
             "pilotes": self.mem["pilotes"],
             "modes": sorted(self.modes_maison()["modes"]),
             "demandes": self.mem["demandes"],
@@ -603,7 +632,15 @@ class Pilote:
             "propositions": [{k: p[k] for k in ("id", "routine", "texte", "cree", "expire")} for p in self.mem["propositions"]],
             "journal": [{"id": x.get("id"), "le": x.get("le"), "routine": x.get("routine") or x.get("strategie"), "texte": x.get("texte"), "cle": x.get("cle"),
                          "origine": x.get("origine"), "inverse": bool(x.get("inverse")), "annule": x.get("annule")} for x in self.journal()],
-        })
+        }
+        # Chaque publication est une ligne dans la base de Home Assistant : on ne republie que si l'état a changé
+        # (ou toutes les 10 min, pour le signe de vie lu par la surveillance) — 01/12/2026 : 120 lignes de 15 Ko par heure avant.
+        empreinte = json.dumps({k: v for k, v in attributs.items() if k != "dernier_tour"}, sort_keys=True, ensure_ascii=False, default=str)
+        etat = "erreur" if self.erreur else "ok"
+        if empreinte == self._publie and etat == self._publie_etat and self._publie_le and maintenant - self._publie_le < BATTEMENT:
+            return
+        await self.ha.publier(ENTITE_ETAT, etat, attributs)
+        self._publie, self._publie_etat, self._publie_le = empreinte, etat, maintenant
 
     def recevoir_demande(self, donnees):
         if len(self.demandes_fiche) < 20:
@@ -630,6 +667,7 @@ class Pilote:
             await self.relever_programmations(maintenant)
             await self.apprendre_rapport(maintenant)
             await self.recopier_derogation(maintenant)
+            await self.nettoyer(maintenant)
             await self.tour(maintenant)
         self.sauver()
         await self.publier(maintenant)

@@ -226,7 +226,7 @@ async def test_boucle_proposer_accepter_puis_annuler(tmp_path):
     await p.cycle(MIDI + timedelta(minutes=4))
     assert ha.e["switch.ce"]["state"] == "on" and ha.e["input_text.gm_pilote_decision"]["state"] == ""
     attrs = ha.publie["sensor.gm_pilote"][1]
-    assert not attrs["propositions"] and attrs["routines"]["chauffe_eau"]["en_cours"] and attrs["strategies"]["chauffe_eau"]["en_cours"]
+    assert not attrs["propositions"] and attrs["routines"]["chauffe_eau"]["en_cours"]
     assert attrs["pilotes"] == {"switch.ce": "chauffe_eau"}
     action = next(x for x in attrs["journal"] if x["inverse"])
     ha.e["input_text.gm_pilote_decision"]["state"] = f"annuler:{action['id']}"
@@ -319,3 +319,29 @@ async def test_rapport_des_groupes_appris_sur_les_mesures_communes(tmp_path):
     await p.apprendre_rapport(MIDI + timedelta(days=1))          # changement de jour : ajustement de 20 %
     assert ("input_number.set_value", {"entity_id": "input_number.rapport_groupe_2_groupe_5", "value": 0.56}) in ha.appels
     assert p.mem["rapport"]["n"] == 0
+
+
+async def test_publication_seulement_si_changement_et_nettoyage_de_nuit(tmp_path):
+    ha = faux()
+    p = Pilote(ha, OPT, tmp_path)
+    publications = []
+    vrai = ha.publier
+    async def compter(entite, etat, attributs):
+        publications.append(attributs.get("dernier_tour")); await vrai(entite, etat, attributs)
+    ha.publier = compter
+    for m in range(0, 9):                                   # 9 cycles de 1 min, rien ne change
+        await p.cycle(MIDI + timedelta(minutes=m), avec_routines=False)
+    assert len(publications) == 1
+    await p.cycle(MIDI + timedelta(minutes=11), avec_routines=False)   # signe de vie au bout de 10 min
+    assert len(publications) == 2
+    p.erreur = "compteur de la maison indisponible"                    # un changement : publié tout de suite
+    await p.publier(MIDI + timedelta(minutes=12))
+    assert len(publications) == 3
+    # nettoyage : une fois par nuit, après 3 h 30, règles de purge de la PAC et de GM Pilote
+    await p.nettoyer(datetime(2026, 7, 2, 3, 0, tzinfo=PARIS))
+    assert not [a for a in ha.appels if a[0] == "recorder.purge_entities"]
+    await p.nettoyer(datetime(2026, 7, 2, 3, 31, tzinfo=PARIS))
+    await p.nettoyer(datetime(2026, 7, 2, 9, 0, tzinfo=PARIS))
+    purges = [a[1] for a in ha.appels if a[0] == "recorder.purge_entities"]
+    assert len(purges) == 2 and purges[0]["keep_days"] == 3 and "climate.maison_room_*" in purges[0]["entity_globs"]
+    assert purges[1] == {"entity_globs": ["sensor.gm_pilote"], "keep_days": 2}
