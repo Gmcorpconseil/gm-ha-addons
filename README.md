@@ -28,3 +28,9 @@ L'agent n'est exposé que sur le port 8099 du réseau local et par le tunnel Clo
 
 ### Tests
 `pip install aiohttp pytest pytest-aiohttp` puis `python3 -m pytest tests/` (faux Supervisor et faux Home Assistant).
+
+## Mode secours (1.2.0)
+Si Home Assistant ne répond plus (arrêté, bloqué au démarrage), l'agent accepte encore un jeton déjà validé dans les
+30 derniers jours (seule son empreinte SHA-256 est gardée dans `/data`), uniquement pour les gestes de secours :
+état et journaux (`core`, `host`, `supervisor`, `network`, `dns`, `resolution`), `core/start|restart|stop`,
+`host/reboot`, `dns/restart`. Tout le reste répond 503. Un jeton refusé par Home Assistant est oublié.

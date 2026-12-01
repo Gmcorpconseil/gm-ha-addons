@@ -1,5 +1,5 @@
 name: GM Agent
-version: "1.1.0"
+version: "1.2.0"
 slug: gm_agent
 description: >-
   Agent de GM Home : donne à GM Home, à Hector et à Claude un accès contrôlé au Supervisor et au canal

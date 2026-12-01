@@ -70,3 +70,20 @@ async def test_websocket_identite_supervisor(client):
     h = {"Authorization": f"Bearer {ADMIN}", "X-GM-Agent-As": "supervisor"}
     r = await client.post("/ws", headers=h, json={"type": "backup/config/info"})
     assert r.status == 200
+
+async def test_mode_secours_quand_home_assistant_ne_repond_pas(client, tmp_path, monkeypatch):
+    import agent
+    monkeypatch.setattr(agent, "DONNEES", str(tmp_path))
+    h = {"Authorization": f"Bearer {ADMIN}"}
+    # 1. Home Assistant répond : jeton validé, empreinte gardée (jamais le jeton lui-même)
+    assert (await client.get("/sante", headers=h)).status == 200
+    contenu = (tmp_path / "jetons_valides.json").read_text()
+    assert ADMIN not in contenu and len(json.loads(contenu)) == 1
+    # 2. Home Assistant ne répond plus
+    agent._cache_jetons.clear()
+    monkeypatch.setattr(agent, "_url_core", "http://127.0.0.1:9")
+    assert (await client.post("/supervisor/core/restart", headers=h)).status != 401          # geste de secours : relayé
+    assert (await client.get("/supervisor/network/info", headers=h)).status == 200
+    r = await client.get("/core/states", headers=h); assert r.status == 503                   # le reste : refusé
+    r = await client.post("/supervisor/network/interface/wlp2s0/update", headers=h, json={}); assert r.status == 503
+    assert (await client.get("/supervisor/network/info", headers={"Authorization": "Bearer inconnu"})).status == 503

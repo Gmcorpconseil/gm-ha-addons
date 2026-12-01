@@ -10,6 +10,10 @@ Sécurité :
   - chaque appel doit porter « Authorization: Bearer <jeton> », un jeton longue durée d'un
     utilisateur ADMINISTRATEUR de Home Assistant ; l'agent le vérifie auprès de Home Assistant
     (résultat gardé 5 minutes). Supprimer le jeton dans Home Assistant coupe l'accès.
+  - MODE SECOURS (1.2.0) : si Home Assistant ne répond pas (arrêté, bloqué), l'agent accepte un jeton
+    déjà validé dans les 30 derniers jours (seule son empreinte SHA-256 est gardée, dans /data), et
+    SEULEMENT pour les gestes de secours : état et journaux, relancer Home Assistant, redémarrer
+    l'ordinateur, relancer le DNS (liste SECOURS). Un jeton refusé par Home Assistant est oublié.
   - l'agent n'est exposé que par le tunnel Cloudflare (et le port 8099 du réseau local) ;
   - chaque appel est noté dans le journal de l'extension (méthode, chemin, statut ; jamais les jetons).
 Aucun secret n'est stocké dans le code ni sur le disque.
@@ -25,12 +29,21 @@ import time
 import aiohttp
 from aiohttp import web
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 PORT = 8099
 SUPERVISOR = os.environ.get("GM_AGENT_SUPERVISOR_URL", "http://supervisor")  # modifiable pour les tests
 SUPERVISOR_TOKEN = os.environ.get("SUPERVISOR_TOKEN", "")
 CACHE_SECONDES = 300
 DELAI_WS = 60
+DONNEES = os.environ.get("GM_AGENT_DATA", "/data")
+SECOURS_JOURS = 30
+# Gestes permis quand Home Assistant ne répond pas (méthode, chemin sous /supervisor/)
+SECOURS = {
+    ("GET", "core/info"), ("GET", "core/logs"), ("GET", "core/stats"), ("POST", "core/start"), ("POST", "core/restart"),
+    ("POST", "core/stop"), ("GET", "host/info"), ("GET", "host/logs"), ("POST", "host/reboot"), ("GET", "network/info"),
+    ("GET", "dns/info"), ("POST", "dns/restart"), ("GET", "info"), ("GET", "supervisor/info"), ("GET", "supervisor/logs"),
+    ("GET", "resolution/info"),
+}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("gm_agent")
@@ -63,8 +76,32 @@ async def url_core(session: aiohttp.ClientSession) -> str:
     return _url_core
 
 
-async def jeton_admin_valide(session: aiohttp.ClientSession, jeton: str) -> bool:
-    """Vrai si le jeton est accepté par Home Assistant sur une route réservée aux administrateurs."""
+def _fichier_secours() -> str:
+    return os.path.join(DONNEES, "jetons_valides.json")
+
+
+def _lire_secours() -> dict:
+    try:
+        with open(_fichier_secours(), encoding="utf-8") as f:
+            return {k: v for k, v in json.load(f).items() if v > time.time()}
+    except (OSError, ValueError):
+        return {}
+
+
+def _ecrire_secours(empreintes: dict) -> None:
+    try:
+        os.makedirs(DONNEES, exist_ok=True)
+        tmp = _fichier_secours() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(empreintes, f)
+        os.replace(tmp, _fichier_secours())
+    except OSError as err:
+        log.warning("empreintes de secours non enregistrées : %s", err)
+
+
+async def jeton_admin_valide(session: aiohttp.ClientSession, jeton: str) -> bool | None:
+    """True : jeton accepté par Home Assistant (route réservée aux administrateurs) ; False : refusé ;
+    None : Home Assistant ne répond pas (erreur réseau ou 5xx) — le mode secours décide."""
     cle = _empreinte(jeton)
     if _cache_jetons.get(cle, 0) > time.time():
         return True
@@ -74,20 +111,47 @@ async def jeton_admin_valide(session: aiohttp.ClientSession, jeton: str) -> bool
             headers={"Authorization": f"Bearer {jeton}"},
             timeout=aiohttp.ClientTimeout(total=10),
         ) as r:
-            ok = r.status == 200
+            statut = r.status
     except Exception as err:  # noqa: BLE001
-        log.warning("vérification du jeton impossible : %s", err)
-        return False
-    if ok:
+        log.warning("Home Assistant ne répond pas : %s", err)
+        return None
+    if statut >= 500:
+        return None
+    secours = _lire_secours()
+    if statut == 200:
         _cache_jetons[cle] = time.time() + CACHE_SECONDES
-    return ok
+        if secours.get(cle, 0) < time.time() + (SECOURS_JOURS - 1) * 86400:   # au plus une écriture par jour
+            secours[cle] = time.time() + SECOURS_JOURS * 86400
+            _ecrire_secours(secours)
+        return True
+    if cle in secours:   # refusé par Home Assistant : oublié aussi pour le mode secours
+        del secours[cle]
+        _ecrire_secours(secours)
+    return False
+
+
+def geste_de_secours(methode: str, chemin: str) -> bool:
+    if chemin == "/sante":
+        return True
+    if not chemin.startswith("/supervisor/"):
+        return False
+    return (methode, chemin[len("/supervisor/"):].rstrip("/")) in SECOURS
 
 
 @web.middleware
 async def authentification(request: web.Request, handler):
     entete = request.headers.get("Authorization", "")
     jeton = entete[7:].strip() if entete.startswith("Bearer ") else ""
-    if not jeton or not await jeton_admin_valide(request.app["session"], jeton):
+    valide = await jeton_admin_valide(request.app["session"], jeton) if jeton else False
+    if valide is None:
+        if _empreinte(jeton) in _lire_secours() and geste_de_secours(request.method, request.path):
+            reponse = await handler(request)
+            log.warning("SECOURS %s %s -> %s (Home Assistant ne répond pas)", request.method, request.path, reponse.status)
+            return reponse
+        log.info("%s %s -> 503 (Home Assistant ne répond pas)", request.method, request.path)
+        return web.json_response({"erreur": "Home Assistant ne répond pas ; seuls les gestes de secours sont possibles",
+                                  "secours": sorted(f"{m} /supervisor/{c}" for m, c in SECOURS)}, status=503)
+    if not valide:
         log.info("%s %s -> 401", request.method, request.path)
         return web.json_response({"erreur": "jeton administrateur Home Assistant requis"}, status=401)
     reponse = await handler(request)
