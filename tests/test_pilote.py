@@ -1,0 +1,321 @@
+"""Tests de GM Pilote (python3 -m pytest tests/) : routines (chauffe-eau, présence), arbitrage, chocs, boucle complète."""
+import json, os, sys
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "gm_pilote"))
+from routines import ChauffeEau, Presence, analyser_chocs  # noqa: E402
+from pilote import DEFAUTS, Pilote  # noqa: E402
+
+PARIS = ZoneInfo("Europe/Paris")
+MIDI = datetime(2026, 7, 1, 12, 0, tzinfo=PARIS)
+OPT = {**DEFAUTS, "chauffe_eau_interrupteur": "switch.ce", "chauffe_eau_puissance": "sensor.ce_p", "puissance_reseau": "sensor.reseau",
+       "heures_creuses": "binary_sensor.hc", "couleur_tempo": "sensor.tempo", "zones_pac": ["climate.z0", "climate.z1"],
+       "pac_absence": "switch.pac_absence"}
+
+
+def types(d):
+    return [(x["type"], x.get("cle")) for x in d if x["type"] not in ("noter", "liberer")]
+
+
+# ---------------------------------------------------------------- chauffe-eau
+def obs_ce(reseau=0.0, on=False, p=0.0, hc=False, tempo="Bleu", delestage=False, rouge=False):
+    e = {"switch.ce": {"state": "on" if on else "off"}, "sensor.ce_p": {"state": str(p)}, "sensor.reseau": {"state": str(reseau)}}
+    return {"etats": e, "heures_creuses": hc, "tempo": tempo, "delestage_en_cours": delestage, "jour_rouge_actif": rouge}
+
+
+def derouler(r, mem, reg, etapes):
+    d = []
+    for minute, o in etapes:
+        d = r.decider(o, mem, reg, MIDI + timedelta(minutes=minute))
+    return d
+
+
+AUTO = {"mode": "Automatique", "import_accepte": 500, "demarrages_max": 4}
+PROPOSER = {**AUTO, "mode": "Me proposer"}
+CE = lambda: ChauffeEau(OPT)  # noqa: E731
+
+
+def test_surplus_confirme_3_min_allume_en_automatique():
+    r, mem = CE(), {}
+    assert ("agir", "ce_solaire") not in types(derouler(r, mem, AUTO, [(0, obs_ce(-2000)), (2, obs_ce(-2000))]))
+    d = derouler(r, mem, AUTO, [(3, obs_ce(-2000))])
+    assert ("agir", "ce_solaire") in types(d)
+    x = next(x for x in d if x.get("cle") == "ce_solaire")
+    assert x["etapes"] == [{"service": "switch.turn_on", "entite": "switch.ce"}] and x["prendre"] == ["switch.ce"]
+
+
+def test_surplus_insuffisant_ou_interrompu():
+    r = CE()
+    assert ("agir", "ce_solaire") not in types(derouler(r, {}, AUTO, [(m, obs_ce(-1800)) for m in range(6)]))
+    assert ("agir", "ce_solaire") not in types(derouler(r, {}, AUTO, [(0, obs_ce(-2000)), (2, obs_ce(100)), (4, obs_ce(-2000))]))
+
+
+def test_me_proposer_puis_retrait():
+    r, mem = CE(), {}
+    assert ("proposer", "ce_solaire") in types(derouler(r, mem, PROPOSER, [(0, obs_ce(-2500)), (3, obs_ce(-2500))]))
+    assert ("retirer", "ce_solaire") in types(derouler(r, mem, PROPOSER, [(4, obs_ce(300))]))
+
+
+def test_desactive_et_garde_fous():
+    r = CE()
+    assert not [x for x in derouler(r, {}, {**AUTO, "mode": "Désactivé"}, [(m, obs_ce(-3000)) for m in range(5)]) if x["type"] in ("agir", "proposer")]
+    for k in ({"delestage": True}, {"rouge": True}):
+        assert ("agir", "ce_solaire") not in types(derouler(r, {}, AUTO, [(m, obs_ce(-3000, **k)) for m in range(5)]))
+    mem = {"jour": MIDI.date().isoformat(), "demarrages": 4}
+    assert ("agir", "ce_solaire") not in types(derouler(r, mem, AUTO, [(m, obs_ce(-3000)) for m in range(5)]))
+
+
+def test_arret_import_apres_marche_minimale_et_arret_minimal():
+    r, mem = CE(), {}
+    d = derouler(r, mem, AUTO, [(0, obs_ce(-2500)), (3, obs_ce(-2500))])
+    r.executee(next(x for x in d if x.get("cle") == "ce_solaire"), mem, MIDI + timedelta(minutes=3))
+    assert ("agir", "ce_arret") not in types(derouler(r, mem, AUTO, [(4, obs_ce(900, True, 2200)), (8, obs_ce(900, True, 2200))]))
+    d = derouler(r, mem, AUTO, [(13, obs_ce(900, True, 2200))])
+    assert ("agir", "ce_arret") in types(d)
+    r.executee(next(x for x in d if x.get("cle") == "ce_arret"), mem, MIDI + timedelta(minutes=13))
+    assert ("agir", "ce_solaire") not in types(derouler(r, mem, AUTO, [(14, obs_ce(-3000)), (18, obs_ce(-3000))]))
+
+
+def test_arret_automatique_en_me_proposer_ballon_chaud_et_jour_rouge():
+    r = CE()
+    mem = {"solaire": True, "solaire_depuis": MIDI.isoformat()}
+    d = derouler(r, mem, PROPOSER, [(1, obs_ce(-2000, True, 0)), (4, obs_ce(-2000, True, 0))])
+    assert ("agir", "ce_arret") in types(d) and "eau chaude" in next(x for x in d if x.get("cle") == "ce_arret")["texte"]
+    mem = {"solaire": True, "solaire_depuis": MIDI.isoformat()}
+    assert ("agir", "ce_arret") in types(derouler(r, mem, AUTO, [(1, obs_ce(200, True, 2200, tempo="Rouge")), (4, obs_ce(200, True, 2200, tempo="Rouge"))]))
+
+
+def test_relais_heures_creuses_et_garantie():
+    r, mem = CE(), {"solaire": True, "solaire_depuis": MIDI.isoformat()}
+    d = derouler(r, mem, AUTO, [(1, obs_ce(2500, True, 2200, hc=True))])
+    assert not [x for x in d if x["type"] == "agir"] and not mem["solaire"]
+    mem = {}
+    assert ("agir", "ce_garantie") not in types(derouler(r, mem, AUTO, [(0, obs_ce(300, hc=True)), (10, obs_ce(300, hc=True))]))
+    d = derouler(r, mem, AUTO, [(16, obs_ce(300, hc=True))])
+    assert ("agir", "ce_garantie") in types(d)
+    r.executee(next(x for x in d if x.get("cle") == "ce_garantie"), mem, MIDI)
+    assert ("agir", "ce_garantie") not in types(derouler(r, mem, AUTO, [(20, obs_ce(300, hc=True))]))
+
+
+# ---------------------------------------------------------------- présence
+def obs_pr(tel="not_home", z0="heat", z1="off", t0=20.0, rouge=False, location=False, absence_pac="off", coches="device_tracker.fold"):
+    e = {"input_text.telephones_presence": {"state": coches}, "device_tracker.fold": {"state": tel},
+         "climate.z0": {"state": z0, "attributes": {"preset_mode": "prog", "temperature": t0}},
+         "climate.z1": {"state": z1, "attributes": {"preset_mode": "prog", "temperature": None}},
+         "switch.pac_absence": {"state": absence_pac}, "input_boolean.mode_location": {"state": "on" if location else "off"}}
+    return {"etats": e, "heures_creuses": False, "tempo": "Bleu", "delestage_en_cours": False, "jour_rouge_actif": rouge}
+
+
+REG_PR = {"mode": "Automatique", "delai_min": 30, "courte": 16, "longue_h": 12}
+
+
+def test_presence_absence_courte_apres_delai_puis_retour_comme_avant():
+    r, mem = Presence(OPT), {}
+    assert ("agir", "pr_baisse") not in types(derouler(r, mem, REG_PR, [(0, obs_pr()), (29, obs_pr())]))
+    d = derouler(r, mem, REG_PR, [(30, obs_pr())])
+    x = next(x for x in d if x.get("cle") == "pr_baisse")
+    assert x["type"] == "agir" and x["etapes"] == [{"service": "climate.set_temperature", "entite": "climate.z0", "donnees": {"temperature": 16.0}}]
+    assert "climate.z1" not in x["photo"]   # zone arrêtée : pas touchée
+    r.executee(x, mem, MIDI)
+    assert ("agir", "pr_baisse") not in types(derouler(r, mem, REG_PR, [(40, obs_pr())]))
+    d = derouler(r, mem, REG_PR, [(60, obs_pr(tel="home"))])
+    y = next(x for x in d if x.get("cle") == "pr_retour")
+    assert y["type"] == "agir" and {"service": "climate.set_preset_mode", "entite": "climate.z0", "donnees": {"preset_mode": "prog"}} in y["etapes"]
+    r.executee(y, mem, MIDI)
+    assert not mem["baisse"]
+
+
+def test_presence_me_proposer_et_retour_toujours_automatique():
+    r, mem = Presence(OPT), {}
+    d = derouler(r, mem, {**REG_PR, "mode": "Me proposer"}, [(0, obs_pr()), (31, obs_pr())])
+    assert ("proposer", "pr_baisse") in types(d)
+    r.executee(next(x for x in d if x.get("cle") == "pr_baisse"), mem, MIDI)
+    d = derouler(r, mem, {**REG_PR, "mode": "Me proposer"}, [(40, obs_pr(tel="home"))])
+    assert ("agir", "pr_retour") in types(d)
+
+
+def test_presence_hors_gel_apres_12_h():
+    r, mem = Presence(OPT), {}
+    d = derouler(r, mem, REG_PR, [(0, obs_pr()), (30, obs_pr())])
+    r.executee(next(x for x in d if x.get("cle") == "pr_baisse"), mem, MIDI)
+    assert ("agir", "pr_horsgel") not in types(derouler(r, mem, REG_PR, [(11 * 60, obs_pr())]))
+    d = derouler(r, mem, REG_PR, [(12 * 60, obs_pr())])
+    h = next(x for x in d if x.get("cle") == "pr_horsgel")
+    assert h["etapes"] == [{"service": "switch.turn_on", "entite": "switch.pac_absence"}]
+    r.executee(h, mem, MIDI)
+    d = derouler(r, mem, REG_PR, [(13 * 60, obs_pr(tel="home", absence_pac="on"))])
+    y = next(x for x in d if x.get("cle") == "pr_retour")
+    assert y["etapes"][0] == {"service": "switch.turn_off", "entite": "switch.pac_absence"}
+
+
+def test_presence_jour_rouge_location_et_telephones_inconnus():
+    r = Presence(OPT)
+    # jour rouge en cours : pas de baisse (la PAC est déjà coupée)
+    assert ("agir", "pr_baisse") not in types(derouler(r, {}, REG_PR, [(0, obs_pr(rouge=True)), (40, obs_pr(rouge=True))]))
+    # retour un jour rouge : les réglages attendent la fin du délestage
+    mem = {"baisse": True, "photo": {"climate.z0": {"hvac_mode": "heat", "preset_mode": "prog", "temperature": 20}}}
+    assert ("agir", "pr_retour") not in types(derouler(r, mem, REG_PR, [(0, obs_pr(tel="home", rouge=True))]))
+    assert ("agir", "pr_retour") in types(derouler(r, mem, REG_PR, [(1, obs_pr(tel="home"))]))
+    # location : rien, et remise en état si la routine avait agi
+    assert ("agir", "pr_baisse") not in types(derouler(r, {}, REG_PR, [(0, obs_pr(location=True)), (40, obs_pr(location=True))]))
+    mem = {"baisse": True, "photo": {"climate.z0": {"hvac_mode": "heat", "preset_mode": "prog"}}}
+    assert ("agir", "pr_retour") in types(derouler(r, mem, REG_PR, [(0, obs_pr(location=True))]))
+    # Freebox en panne ou aucun téléphone coché : aucune décision
+    assert derouler(r, {}, REG_PR, [(0, obs_pr(tel="unavailable")), (40, obs_pr(tel="unavailable"))]) == []
+    assert not [x for x in derouler(r, {}, REG_PR, [(0, obs_pr(coches="")), (40, obs_pr(coches=""))]) if x["type"] in ("agir", "proposer")]
+
+
+def test_chocs_entre_routines():
+    etats = {"input_text.ordre_de_delestage_1": {"state": "switch.chauffe_eau_interrupteur_1,climate.maison_room_0_climatisation"}}
+    chocs = analyser_chocs([Presence(DEFAUTS), ChauffeEau(DEFAUTS)], etats)
+    paires = {tuple(c["routines"]): c for c in chocs}
+    assert paires[("presence", "jour_rouge")]["gagnant"] == "jour_rouge"
+    assert paires[("chauffe_eau", "puissance_maximale")]["gagnant"] == "puissance_maximale"
+    assert ("presence", "chauffe_eau") not in paires
+
+
+# ---------------------------------------------------------------- boucle complète avec un faux Home Assistant
+class FauxHA:
+    def __init__(self, etats):
+        self.e = {k: ({"entity_id": k, **v} if isinstance(v, dict) else {"entity_id": k, "state": v}) for k, v in etats.items()}
+        self.appels, self.publie = [], {}
+
+    async def etats(self):
+        return json.loads(json.dumps(self.e))
+
+    async def appeler(self, service, donnees):
+        self.appels.append((service, donnees))
+        ent = donnees.get("entity_id")
+        if service == "input_text.set_value":
+            self.e[ent]["state"] = donnees["value"]
+        elif service in ("switch.turn_on", "switch.turn_off"):
+            self.e[ent]["state"] = "on" if service.endswith("on") else "off"
+        elif service == "climate.set_temperature":
+            self.e[ent]["attributes"].update(temperature=donnees["temperature"], preset_mode="override")
+        elif service == "climate.set_preset_mode":
+            self.e[ent]["attributes"].update(preset_mode=donnees["preset_mode"])
+        elif service == "climate.set_hvac_mode":
+            self.e[ent]["state"] = donnees["hvac_mode"]
+
+    async def carnet(self, debut, fin):
+        return []
+
+    async def publier(self, entite, etat, attributs):
+        self.publie[entite] = (etat, json.loads(json.dumps(attributs)))
+
+
+def faux(mode_ce="Me proposer", mode_pr="Désactivé", tel="home"):
+    return FauxHA({"switch.ce": "off", "sensor.ce_p": "0", "sensor.reseau": "-2600", "binary_sensor.hc": "off", "sensor.tempo": "Bleu",
+                   "input_select.strategie_chauffe_eau": mode_ce, "input_select.strategie_presence": mode_pr,
+                   "input_text.gm_pilote_decision": "", "input_text.delestage_en_cours": "", "input_boolean.delestage_jour_rouge_actif": "off",
+                   "input_text.telephones_presence": "device_tracker.fold", "device_tracker.fold": tel, "switch.pac_absence": "off",
+                   "input_boolean.mode_location": "off",
+                   "climate.z0": {"state": "heat", "attributes": {"preset_mode": "prog", "temperature": 20.0}},
+                   "climate.z1": {"state": "off", "attributes": {"preset_mode": "prog", "temperature": None}}})
+
+
+async def test_boucle_proposer_accepter_puis_annuler(tmp_path):
+    ha = faux()
+    p = Pilote(ha, OPT, tmp_path)
+    for m in (0, 1, 2, 3):
+        await p.cycle(MIDI + timedelta(minutes=m))
+    props = ha.publie["sensor.gm_pilote"][1]["propositions"]
+    assert len(props) == 1 and ha.e["switch.ce"]["state"] == "off"
+    ha.e["input_text.gm_pilote_decision"]["state"] = f"accepter:{props[0]['id']}"
+    await p.cycle(MIDI + timedelta(minutes=4))
+    assert ha.e["switch.ce"]["state"] == "on" and ha.e["input_text.gm_pilote_decision"]["state"] == ""
+    attrs = ha.publie["sensor.gm_pilote"][1]
+    assert not attrs["propositions"] and attrs["routines"]["chauffe_eau"]["en_cours"] and attrs["strategies"]["chauffe_eau"]["en_cours"]
+    assert attrs["pilotes"] == {"switch.ce": "chauffe_eau"}
+    action = next(x for x in attrs["journal"] if x["inverse"])
+    ha.e["input_text.gm_pilote_decision"]["state"] = f"annuler:{action['id']}"
+    await p.cycle(MIDI + timedelta(minutes=5))
+    assert ha.e["switch.ce"]["state"] == "off" and ha.publie["sensor.gm_pilote"][1]["journal"][0]["annule"] == action["id"]
+    assert ha.publie["sensor.gm_pilote"][1]["pilotes"] == {}
+    assert Pilote(ha, OPT, tmp_path).mem["routines"]["chauffe_eau"]["refus_jusqu"]   # mémoire gardée sur disque
+
+
+async def test_boucle_presence_baisse_et_retour(tmp_path):
+    ha = faux(mode_ce="Désactivé", mode_pr="Automatique", tel="not_home")
+    p = Pilote(ha, OPT, tmp_path)
+    await p.cycle(MIDI)
+    await p.cycle(MIDI + timedelta(minutes=31))
+    assert ha.e["climate.z0"]["attributes"]["temperature"] == 16.0 and ha.e["climate.z1"]["state"] == "off"
+    assert ha.publie["sensor.gm_pilote"][1]["routines"]["presence"]["absence_courte"]
+    ha.e["device_tracker.fold"]["state"] = "home"
+    await p.cycle(MIDI + timedelta(minutes=50))
+    assert ha.e["climate.z0"]["attributes"]["preset_mode"] == "prog" and ha.e["climate.z0"]["state"] == "heat"
+    assert ha.publie["sensor.gm_pilote"][1]["pilotes"] == {}
+
+
+async def test_arbitrage_un_seul_pilote_par_appareil(tmp_path):
+    p = Pilote(faux(), OPT, tmp_path)
+    p.etats = await p.ha.etats()
+    p.mem["pilotes"]["climate.z0"] = "presence"
+    ce = p._routine("chauffe_eau")
+    ce.appareils = lambda: ["switch.ce", "climate.z0"]   # routine moins prioritaire qui voudrait la même zone
+    r = await p.executer(MIDI, {"routine": "chauffe_eau", "texte": "x", "etapes": [{"service": "climate.set_temperature", "entite": "climate.z0", "donnees": {"temperature": 25}}]})
+    assert r is None and not [a for a in p.ha.appels if a[0] == "climate.set_temperature"]
+
+
+async def test_garde_fous_communs(tmp_path):
+    p = Pilote(faux("Automatique"), OPT, tmp_path)
+    for service, entite in (("lock.unlock", "lock.serrure_entree"), ("switch.turn_on", "climate.thermostat_salon"),
+                            ("switch.turn_on", "lock.serrure_entree"), ("switch.turn_on", "switch.autre_appareil")):
+        assert await p.executer(MIDI, {"routine": "chauffe_eau", "texte": "x", "etapes": [{"service": service, "entite": entite}]}) is None
+    assert not [a for a in p.ha.appels if a[0] in ("lock.unlock", "switch.turn_on")]
+
+
+async def test_reprise_memoire_0_1_0(tmp_path):
+    (tmp_path / "memoire.json").write_text(json.dumps({"strategies": {"chauffe_eau": {"demarrages": 2}}, "propositions": [], "compteur": 5}))
+    p = Pilote(faux(), OPT, tmp_path)
+    assert p.mem["routines"]["chauffe_eau"]["demarrages"] == 2 and p.mem["pilotes"] == {}
+
+
+def test_programmations_observees_et_chocs():
+    from routines import programmations_observees
+    def l(jour, h, m, etat="on", e="switch.1_filtration", **ctx):
+        return {"entity_id": e, "name": "Filtration", "state": etat, "when": datetime(2026, 11, jour, h, m, tzinfo=PARIS).isoformat(), **ctx}
+    lignes = [l(j, 1, 0 + j % 2) for j in (24, 25, 26)] + [l(j, 2, 5, "off") for j in (24, 25)] \
+        + [l(j, 8, 11, "on", "switch.ce", context_user_id="abc") for j in (24, 25, 26)] \
+        + [l(j, 6, 0, "off", "switch.ce", context_domain="automation") for j in (24, 25, 26)]
+    p = programmations_observees(lignes)
+    assert p == [{"entite": "switch.1_filtration", "nom": "Filtration", "etat": "on", "heure": "01:00", "jours": 3}]
+    prog = [{"entite": "switch.chauffe_eau_interrupteur_1", "nom": "Chauffe-eau", "etat": "on", "heure": "22:00", "jours": 7}]
+    chocs = analyser_chocs([ChauffeEau(DEFAUTS)], {}, prog)
+    c = next(c for c in chocs if "chauffe_eau" in c["routines"] and c["exterieur"])
+    assert c["gagnant"] is None and c["noms"][1] == "Programmation « Chauffe-eau »" and c["prevu"]   # filet Tuya voulu
+    assert not analyser_chocs([Presence(DEFAUTS)], {}, [{**prog[0], "entite": "climate.maison_room_0_climatisation"}])[-1]["prevu"]
+    assert next(c for c in chocs if "jour_rouge" in c["routines"] and c["exterieur"])["gagnant"] is None
+
+
+async def test_boucle_releve_programmations(tmp_path):
+    ha = faux()
+    async def carnet(debut, fin):
+        return [{"entity_id": "switch.ce", "name": "Chauffe-eau", "state": "on", "when": datetime(2026, 6, j, 22, 0, tzinfo=PARIS).isoformat()} for j in (25, 26, 27)]
+    ha.carnet = carnet
+    p = Pilote(ha, OPT, tmp_path)
+    await p.cycle(MIDI)
+    a = ha.publie["sensor.gm_pilote"][1]
+    assert a["programmations"][0]["heure"] == "22:00"
+    assert any(c["exterieur"] and "chauffe_eau" in c["routines"] for c in a["chocs"])
+
+
+async def test_rapport_des_groupes_appris_sur_les_mesures_communes(tmp_path):
+    ha = faux()
+    ha.e["input_number.rapport_groupe_2_groupe_5"] = {"entity_id": "input_number.rapport_groupe_2_groupe_5", "state": "0.5"}
+    p = Pilote(ha, OPT, tmp_path)
+    p.etats = await ha.etats()
+    # jour 1 : 2 h de mesures communes, groupe 2 = 0,8 × groupe 5
+    ha_e = p.etats
+    ha_e["sensor.groupe_5_panneaux_puissance"] = {"state": "1000"}; ha_e["sensor.groupe_2_panneaux_puissance"] = {"state": "800"}
+    for i in range(240):
+        await p.apprendre_rapport(MIDI + timedelta(seconds=30 * i))
+    # un seul groupe : rien n'est compté
+    ha_e["sensor.groupe_5_panneaux_puissance"] = {"state": "unavailable"}
+    await p.apprendre_rapport(MIDI + timedelta(hours=3))
+    assert p.mem["rapport"]["n"] == 240
+    await p.apprendre_rapport(MIDI + timedelta(days=1))          # changement de jour : ajustement de 20 %
+    assert ("input_number.set_value", {"entity_id": "input_number.rapport_groupe_2_groupe_5", "value": 0.56}) in ha.appels
+    assert p.mem["rapport"]["n"] == 0
