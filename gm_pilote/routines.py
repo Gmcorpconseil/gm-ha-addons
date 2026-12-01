@@ -46,6 +46,102 @@ def _nombre(v):
         return None
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Zones de la PAC Atlantic (Cozytouch) : en programmation, une consigne n'est qu'une DÉROGATION (durée réglée dans la PAC,
+# 2 h par défaut) ; la programmation reprend ensuite. Décision de Grégory (01/12/2026) : une routine passe la zone en
+# manuel (interrupteur « Mode Prog » de la zone) le temps de la routine, puis remet l'état exact d'avant ; un geste de
+# Grégory pendant la routine tient la durée de dérogation, puis la consigne de la routine revient.
+GRACE = timedelta(minutes=3)  # délai de mise à jour des clouds après une action : pas de « maintien » pendant ce temps
+
+
+def compagnon_prog(entite: str):
+    """Interrupteur « Mode Prog » d'une zone de la PAC (climate.maison_room_N_climatisation → switch.maison_room_N_mode_prog)."""
+    if entite.startswith("climate.") and entite.endswith("_climatisation"):
+        return "switch." + entite[len("climate."):-len("_climatisation")] + "_mode_prog"
+    return None
+
+
+def photo_appareil(etats, ent):
+    s = etats.get(ent) or {}
+    a = s.get("attributes") or {}
+    p = {"state": s.get("state"), "temperature": a.get("temperature"), "preset_mode": a.get("preset_mode"),
+         "current_position": a.get("current_position")}
+    c = compagnon_prog(ent)
+    if c and c in etats:
+        p["prog"] = (etats.get(c) or {}).get("state")
+    return p
+
+
+def etapes_consigne(etats, ent, cible):
+    """Consigne durable : zone en programmation → d'abord en manuel (sinon la programmation reprend au bout de la dérogation)."""
+    e = []
+    c = compagnon_prog(ent)
+    if c and (etats.get(c) or {}).get("state") == "on":
+        e.append({"service": "switch.turn_off", "entite": c})
+    e.append({"service": "climate.set_temperature", "entite": ent, "donnees": {"temperature": cible}})
+    return e
+
+
+def restaurer_appareil(ent, p):
+    """Remet un appareil dans l'état de sa photo (mode, consigne, programmation, position)."""
+    d, etapes = ent.split(".")[0], []
+    etat = p.get("state") or p.get("hvac_mode")
+    if d in ("switch", "light"):
+        etapes.append({"service": f"{d}.turn_{'on' if etat == 'on' else 'off'}", "entite": ent})
+    elif d == "climate":
+        etapes.append({"service": "climate.set_hvac_mode", "entite": ent, "donnees": {"hvac_mode": etat}})
+        c = compagnon_prog(ent)
+        if etat != "off":
+            if p.get("prog") == "on" and c:
+                etapes.append({"service": "switch.turn_on", "entite": c})        # la programmation reprend la main
+            elif p.get("prog") is None and p.get("preset_mode") not in ("none", "override", None):
+                etapes.append({"service": "climate.set_preset_mode", "entite": ent, "donnees": {"preset_mode": p["preset_mode"]}})
+            elif p.get("temperature") is not None:
+                etapes.append({"service": "climate.set_temperature", "entite": ent, "donnees": {"temperature": p["temperature"]}})
+    elif d == "cover":
+        if p.get("current_position") is not None:
+            etapes.append({"service": "cover.set_cover_position", "entite": ent, "donnees": {"position": p["current_position"]}})
+        else:
+            etapes.append({"service": "cover.open_cover" if etat == "open" else "cover.close_cover", "entite": ent})
+    return etapes
+
+
+def maintenir(routine, etats, mem, maintenant, duree_derogation_h):
+    """Pendant une routine : chaque zone garde la consigne voulue (`mem["cibles"]` : {zone: {hvac, temp}}).
+    Programmation revenue d'elle-même → consigne remise aussitôt ; geste de Grégory → respecté pendant la durée de
+    dérogation, puis consigne de la routine remise. Renvoie des décisions « maintien » (toujours automatiques)."""
+    d, gestes, agi = [], mem.setdefault("gestes", {}), mem.setdefault("agi_le", {})
+    for ent, c in (mem.get("cibles") or {}).items():
+        s = etats.get(ent) or {}
+        st, at = s.get("state"), s.get("attributes") or {}
+        if st in (None, "unavailable", "unknown") or (agi.get(ent) and maintenant - datetime.fromisoformat(agi[ent]) < GRACE):
+            continue
+        comp = compagnon_prog(ent)
+        prog = bool(comp) and (etats.get(comp) or {}).get("state") == "on"
+        temp = _nombre(at.get("temperature"))
+        ecart = st != c["hvac"] or (c.get("temp") is not None and temp != c["temp"])
+        raison = None
+        if prog and c["hvac"] != "off":
+            raison = "la programmation a repris la main"
+        elif ecart:
+            debut = gestes.setdefault(ent, maintenant.isoformat())
+            if maintenant - datetime.fromisoformat(debut) >= timedelta(hours=duree_derogation_h):
+                raison = f"fin de la dérogation de {duree_derogation_h:g} h"
+        else:
+            gestes.pop(ent, None)
+        if raison:
+            etapes = [] if st == c["hvac"] else [{"service": "climate.set_hvac_mode", "entite": ent, "donnees": {"hvac_mode": c["hvac"]}}]
+            if c["hvac"] != "off" and c.get("temp") is not None:
+                etapes += etapes_consigne(etats, ent, c["temp"])
+            elif prog:
+                etapes.append({"service": "switch.turn_off", "entite": comp})
+            if etapes:
+                gestes.pop(ent, None)
+                d.append(routine._decision("Automatique", "maintien", f"{routine.nom} : consigne remise ({raison})", etapes, None,
+                                           auto=True, appareil=ent))
+    return d
+
+
 class Routine:
     id = nom = mode_entite = ""
     niveau = "optimisation"
@@ -74,6 +170,13 @@ class Routine:
 
     def executee(self, decision, mem, maintenant):
         pass
+
+    @staticmethod
+    def noter_action(decision, mem, maintenant):
+        """Heure de la dernière action sur chaque appareil (délai de grâce du maintien)."""
+        agi = mem.setdefault("agi_le", {})
+        for e in decision.get("etapes") or []:
+            agi[e["entite"]] = maintenant.isoformat()
 
     def annulee(self, decision, mem, maintenant):
         """Grégory a annulé une action : la routine se met en retrait une heure."""
@@ -259,11 +362,7 @@ class Presence(Routine):
             etapes.append({"service": "switch.turn_off", "entite": self.opt["pac_absence"]})
         if avec_zones:
             for z, p in (mem.get("photo") or {}).items():
-                etapes.append({"service": "climate.set_hvac_mode", "entite": z, "donnees": {"hvac_mode": p["hvac_mode"]}})
-                if p.get("preset_mode") and p["preset_mode"] not in ("none", "override"):
-                    etapes.append({"service": "climate.set_preset_mode", "entite": z, "donnees": {"preset_mode": p["preset_mode"]}})
-                elif p.get("temperature") is not None:
-                    etapes.append({"service": "climate.set_temperature", "entite": z, "donnees": {"temperature": p["temperature"]}})
+                etapes += restaurer_appareil(z, p)
         return etapes
 
     def decider(self, obs, mem, reg, maintenant):
@@ -300,19 +399,23 @@ class Presence(Routine):
         if duree < timedelta(minutes=reg.get("delai_min", 30)) or self.en_retrait(mem, maintenant):
             return self._retirer("pr_baisse", "pr_horsgel")
         courte = max(16.0, float(reg.get("courte", 16)))
+        if mem.get("baisse") and not rouge:
+            d += maintenir(self, etats, mem, maintenant, obs.get("duree_derogation_h", 2))
         if not mem.get("baisse") and not rouge:
-            photo, etapes = {}, []
+            photo, etapes, cibles = {}, [], {}
             for z in self.opt["zones_pac"]:
                 s = etats.get(z) or {}
                 a = s.get("attributes") or {}
                 if s.get("state") in ("heat", "auto"):
-                    photo[z] = {"hvac_mode": s["state"], "preset_mode": a.get("preset_mode"), "temperature": a.get("temperature")}
-                    if a.get("temperature") is None or float(a["temperature"]) > courte:
-                        etapes.append({"service": "climate.set_temperature", "entite": z, "donnees": {"temperature": courte}})
+                    photo[z] = photo_appareil(etats, z)
+                    if a.get("temperature") is None or float(a["temperature"]) > courte or photo[z].get("prog") == "on":
+                        etapes += etapes_consigne(etats, z, courte)
+                        cibles[z] = {"hvac": s["state"], "temp": courte}
+            photo = {z: p for z, p in photo.items() if z in cibles}
             if etapes:
                 inverse = self._restaurer({"photo": photo})
                 d.append(self._decision(mode, "pr_baisse", f"Maison vide depuis {int(duree.total_seconds() // 60)} min : chauffage à {courte:g} °C",
-                                        etapes, inverse, prendre=list(photo), photo=photo))
+                                        etapes, inverse, prendre=list(photo), photo=photo, cibles=cibles))
         if not mem.get("horsgel") and duree >= timedelta(hours=reg.get("longue_h", 12)):
             pa = self.opt["pac_absence"]
             if (etats.get(pa) or {}).get("state") == "off":
@@ -322,19 +425,20 @@ class Presence(Routine):
 
     def executee(self, decision, mem, maintenant):
         cle = decision.get("cle")
+        self.noter_action(decision, mem, maintenant)
         if cle == "pr_baisse":
-            mem.update(baisse=True, photo=decision.get("photo") or {})
+            mem.update(baisse=True, photo=decision.get("photo") or {}, cibles=decision.get("cibles") or {}, gestes={})
         elif cle == "pr_horsgel":
             mem["horsgel"] = True
         elif cle == "pr_retour":
             mem["horsgel"] = False
             if decision.get("zones", True):
-                mem.update(baisse=False, photo={})
+                mem.update(baisse=False, photo={}, cibles={}, gestes={})
 
     def annulee(self, decision, mem, maintenant):
         super().annulee(decision, mem, maintenant)
         if decision.get("cle") == "pr_baisse":
-            mem.update(baisse=False, photo={})
+            mem.update(baisse=False, photo={}, cibles={}, gestes={})
         elif decision.get("cle") == "pr_horsgel":
             mem["horsgel"] = False
 

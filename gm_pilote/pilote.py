@@ -20,9 +20,9 @@ from zoneinfo import ZoneInfo
 
 import atelier
 from fiches import FICHES_PAR_DEFAUT, FicheRoutine, type_appareil, verifier_fiche
-from routines import DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
+from routines import compagnon_prog, DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
@@ -48,6 +48,7 @@ DEFAUTS = {
     "groupe_5": "sensor.groupe_5_panneaux_puissance",
     "groupe_2": "sensor.groupe_2_panneaux_puissance",
     "rapport_groupes": "input_number.rapport_groupe_2_groupe_5",
+    "duree_derogation": "input_number.duree_derogation_pac",
 }
 # Inventaire des appareils pilotables : entité, nom, pièce, étage (rendu par Home Assistant)
 MODELE_INVENTAIRE = ("{% set ns = namespace(l=[]) %}{% for s in states.climate|list + states.switch|list + states.cover|list"
@@ -259,6 +260,7 @@ class Pilote:
     def controler(self, routine, etapes) -> str | None:
         """Raison du refus, ou None si toutes les étapes sont permises."""
         permis = set(routine.appareils()) | set((getattr(routine, "fiche", None) and self._mem(routine).get("photo") or {}))
+        permis |= {c for c in map(compagnon_prog, permis) if c}   # interrupteur « Mode Prog » des zones de la PAC pilotées
         for e in etapes:
             s, ent = e["service"], e["entite"]
             if s not in SERVICES_AUTORISES or ent.startswith(INTERDITS) or s.split(".")[0] != ent.split(".")[0] or ent not in permis:
@@ -406,6 +408,7 @@ class Pilote:
             "delestage_en_cours": bool((self._etat("input_text.delestage_en_cours") or "").strip(" ,")),
             "jour_rouge_actif": self._etat("input_boolean.delestage_jour_rouge_actif") == "on",
             "tempo_demain": self._etat(o["couleur_tempo_demain"]),
+            "duree_derogation_h": self.duree_derogation(),
             **self.modes_maison(),
             "temperatures": self.temperatures(),
             "pris_par_plus_prioritaire": self.pris_par_plus_prioritaire,
@@ -485,6 +488,24 @@ class Pilote:
             log.warning("carnet de bord illisible : %s", err)
             return
         self.programmations = self.mem["programmations"] = programmations_observees(lignes)
+
+    def duree_derogation(self):
+        v = _nombre(self._etat(self.opt["duree_derogation"]))
+        return v if v and 1 <= v <= 24 else 2.0
+
+    async def recopier_derogation(self, maintenant):
+        """Durée de dérogation réglée dans GM Home (2 h par défaut) recopiée dans chaque zone de la PAC : hors routine, la
+        PAC applique la même durée avant que la programmation reprenne la main."""
+        if _nombre(self._etat(self.opt["duree_derogation"])) is None:
+            return
+        v = self.duree_derogation()
+        for z in self.opt["zones_pac"]:
+            n = "number." + z[len("climate."):].replace("_climatisation", "_duree_delegation_z1")
+            actuel = _nombre(self._etat(n))
+            if actuel is not None and actuel != v:
+                await self.ha.appeler("number.set_value", {"entity_id": n, "value": v})
+                self.etats.setdefault(n, {})["state"] = str(v)
+                await self.noter(maintenant, "pac", f"Durée de dérogation de la PAC : {actuel:g} h → {v:g} h ({(self.etats.get(z) or {}).get('attributes', {}).get('friendly_name') or z})")
 
     async def apprendre_rapport(self, maintenant):
         """Rapport de production groupe 2 / groupe 5 (sert à estimer la production quand un groupe ne répond plus,
@@ -580,7 +601,7 @@ class Pilote:
                                     remplacees={r.id for r in self.routines if isinstance(r, FicheRoutine) and r.fiche.get("mode") != "Désactivé"}),
             "programmations": self.programmations,
             "propositions": [{k: p[k] for k in ("id", "routine", "texte", "cree", "expire")} for p in self.mem["propositions"]],
-            "journal": [{"id": x.get("id"), "le": x.get("le"), "routine": x.get("routine") or x.get("strategie"), "texte": x.get("texte"),
+            "journal": [{"id": x.get("id"), "le": x.get("le"), "routine": x.get("routine") or x.get("strategie"), "texte": x.get("texte"), "cle": x.get("cle"),
                          "origine": x.get("origine"), "inverse": bool(x.get("inverse")), "annule": x.get("annule")} for x in self.journal()],
         })
 
@@ -608,6 +629,7 @@ class Pilote:
             await self.relever_inventaire(maintenant)
             await self.relever_programmations(maintenant)
             await self.apprendre_rapport(maintenant)
+            await self.recopier_derogation(maintenant)
             await self.tour(maintenant)
         self.sauver()
         await self.publier(maintenant)

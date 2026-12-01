@@ -10,7 +10,7 @@ Fiche de nuit en « Me proposer » : la proposition est faite **à l'avance** (d
 import re
 from datetime import datetime, timedelta
 
-from routines import MODES, PRIORITES, Routine, _date, _depuis, _nombre
+from routines import MODES, PRIORITES, Routine, _date, _depuis, _nombre, etapes_consigne, maintenir, photo_appareil, restaurer_appareil
 
 JOURS = ["lun", "mar", "mer", "jeu", "ven", "sam", "dim"]
 TYPES = ("chauffage", "pac", "radiateur", "chauffe-eau", "volet", "eclairage", "prise", "piscine")
@@ -234,7 +234,7 @@ class FicheRoutine(Routine):
     def _etapes(self, obs, reg):
         e, gf = obs["etats"], self.fiche.get("garde_fous") or {}
         pris = obs.get("pris_par_plus_prioritaire", lambda ent, prio: False)
-        etapes, photo, rappels = [], {}, []
+        etapes, photo, rappels, cibles = [], {}, [], {}
         for a in self.fiche.get("faire") or []:
             if a["brique"] == "rappeler":
                 rappels.append(str(a.get("message") or self.nom))
@@ -244,8 +244,7 @@ class FicheRoutine(Routine):
                 st, at, d = s.get("state"), s.get("attributes") or {}, ent.split(".")[0]
                 if st in (None, "unavailable", "unknown") or pris(ent, self.priorite):
                     continue
-                photo.setdefault(ent, {"state": st, "temperature": at.get("temperature"), "preset_mode": at.get("preset_mode"),
-                                       "current_position": at.get("current_position")})
+                photo.setdefault(ent, photo_appareil(e, ent))
                 b = a["brique"]
                 if (b in ("eteindre", "arreter_chauffage") and st == "off") or (b == "allumer" and st == "on"):
                     continue  # déjà dans l'état voulu : ni action, ni photo (rien à remettre)
@@ -254,9 +253,12 @@ class FicheRoutine(Routine):
                 elif b == "arreter_chauffage":
                     etapes.append({"service": "climate.set_hvac_mode", "entite": ent, "donnees": {"hvac_mode": "off"}} if d == "climate"
                                   else {"service": f"{d}.turn_off", "entite": ent})
+                    if d == "climate":
+                        cibles[ent] = {"hvac": "off"}
                 elif b == "mode_chauffage" and d == "climate":
                     mode = {"arret": "off", "chauffe": "heat", "auto": "auto"}.get(a.get("mode"), a.get("mode"))
                     etapes.append({"service": "climate.set_hvac_mode", "entite": ent, "donnees": {"hvac_mode": mode}})
+                    cibles[ent] = {"hvac": mode}
                 elif b == "consigne" and d == "climate" and st != "off":
                     actuelle = _nombre(at.get("temperature"))
                     if "ecart" in a:
@@ -269,8 +271,9 @@ class FicheRoutine(Routine):
                         continue
                     haut = min(float(_valeur(gf.get("consigne_maximale", 24), reg)), _nombre(at.get("max_temp")) or 30)
                     cible = round(max(_nombre(at.get("min_temp")) or 5, min(haut, cible)) * 2) / 2
-                    if cible != actuelle:
-                        etapes.append({"service": "climate.set_temperature", "entite": ent, "donnees": {"temperature": cible}})
+                    if cible != actuelle or photo[ent].get("prog") == "on":
+                        etapes += etapes_consigne(e, ent, cible)   # zone en programmation : d'abord en manuel
+                        cibles[ent] = {"hvac": st, "temp": cible}
                 elif b == "volet" and d == "cover":
                     pos = a.get("position")
                     if pos is not None:
@@ -278,6 +281,7 @@ class FicheRoutine(Routine):
                     else:
                         etapes.append({"service": "cover.open_cover" if a.get("action") == "ouvrir" else "cover.close_cover", "entite": ent})
         touches = {x["entite"] for x in etapes}
+        self._cibles = {k: v for k, v in cibles.items() if k in touches}
         return etapes, {k: v for k, v in photo.items() if k in touches}, rappels
 
     def _garde_fou(self, obs, mem, reg):
@@ -295,29 +299,13 @@ class FicheRoutine(Routine):
                 pieces.append(f"{piece} {nombre_fr(t)} °C")
         if not etapes:
             return []
+        cibles = {x["entite"]: {"hvac": "heat", "temp": mini + 1} for x in etapes}
         return [self._decision("Automatique", "garde_fou", f"{self.nom} : garde-fou, remis en chauffe à {nombre_fr(mini + 1)} °C ({', '.join(pieces)})",
-                               etapes, None, auto=True)]
+                               etapes, None, auto=True, cibles=cibles)]
 
     @staticmethod
     def restaurer(photo):
-        etapes = []
-        for ent, p in (photo or {}).items():
-            d = ent.split(".")[0]
-            if d in ("switch", "light"):
-                etapes.append({"service": f"{d}.turn_{'on' if p['state'] == 'on' else 'off'}", "entite": ent})
-            elif d == "climate":
-                etapes.append({"service": "climate.set_hvac_mode", "entite": ent, "donnees": {"hvac_mode": p["state"]}})
-                if p["state"] != "off":
-                    if p.get("preset_mode") not in PRESETS_LIBRES:
-                        etapes.append({"service": "climate.set_preset_mode", "entite": ent, "donnees": {"preset_mode": p["preset_mode"]}})
-                    elif p.get("temperature") is not None:
-                        etapes.append({"service": "climate.set_temperature", "entite": ent, "donnees": {"temperature": p["temperature"]}})
-            elif d == "cover":
-                if p.get("current_position") is not None:
-                    etapes.append({"service": "cover.set_cover_position", "entite": ent, "donnees": {"position": p["current_position"]}})
-                else:
-                    etapes.append({"service": "cover.open_cover" if p["state"] == "open" else "cover.close_cover", "entite": ent})
-        return etapes
+        return [x for ent, p in (photo or {}).items() for x in restaurer_appareil(ent, p)]
 
     # ---------- décision ----------
     def decider(self, obs, mem, reg, maintenant):
@@ -334,7 +322,8 @@ class FicheRoutine(Routine):
             duree_max = _nombre(_valeur(gf.get("duree_maximale_h"), reg))
             depasse = duree_max and maintenant - _date(mem, "debut") > timedelta(hours=duree_max)
             if dans and mode != "Désactivé" and not depasse:
-                return d + self._garde_fou(obs, mem, reg)
+                gf_d = self._garde_fou(obs, mem, reg)
+                return d + gf_d + (maintenir(self, obs["etats"], mem, maintenant, obs.get("duree_derogation_h", 2)) if not gf_d else [])
             if self.fiche.get("a_la_fin", "remettre_comme_avant") == "rien":
                 return [{"type": "liberer", "routine": self.id, "cle": "fin", "liberer": list(mem.get("photo") or {})}]
             if bloque:
@@ -359,7 +348,7 @@ class FicheRoutine(Routine):
             if etapes:
                 accord = mode == "Automatique" or (mem.get("accords") or {}).get(occ)
                 d.append(self._decision("Automatique" if accord else mode, "debut", f"{self.nom} : {self.description()}",
-                                        etapes, self.restaurer(photo), prendre=list(photo), photo=photo, occ=occ))
+                                        etapes, self.restaurer(photo), prendre=list(photo), photo=photo, occ=occ, cibles=self._cibles))
             return d
         d += self._retirer("debut")
         # Proposition à l'avance (routine de nuit) : tout est réuni sauf l'horaire
@@ -387,13 +376,17 @@ class FicheRoutine(Routine):
 
     def executee(self, decision, mem, maintenant):
         cle = decision.get("cle") or ""
+        self.noter_action(decision, mem, maintenant)
         if cle == "debut":
-            mem.update(actif=True, photo=decision.get("photo") or {}, debut=maintenant.isoformat(), occ=decision.get("occ"), attente=False)
+            mem.update(actif=True, photo=decision.get("photo") or {}, debut=maintenant.isoformat(), occ=decision.get("occ"), attente=False,
+                       cibles=decision.get("cibles") or {}, gestes={})
+        elif cle == "garde_fou":
+            mem.setdefault("cibles", {}).update(decision.get("cibles") or {})
         elif cle == "fin":
             finies = (mem.get("finies") or [])[-10:]
             if self._horaire() and mem.get("occ"):
                 finies.append(mem["occ"])
-            mem.update(actif=False, photo={}, attente=False, finies=finies)
+            mem.update(actif=False, photo={}, attente=False, finies=finies, cibles={}, gestes={})
         elif cle.startswith("plan_"):
             mem.setdefault("accords", {})[decision.get("occ")] = True
 
