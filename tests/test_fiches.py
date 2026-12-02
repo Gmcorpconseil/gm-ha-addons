@@ -269,3 +269,35 @@ async def test_bascule_indicateur_couleur_du_jour_et_chocs(tmp_path):
     paires = [tuple(sorted(c["routines"])) for c in att["chocs"] if "jour_rouge" in c["routines"]]
     assert "jour_rouge" in att["modes"] and len(paires) == len(set(paires))   # plus de doublon fiche + automatisation
     assert all(c["gagnant"] == "jour_rouge" for c in att["chocs"] if set(c["routines"]) == {"presence", "jour_rouge"})
+
+
+def test_jour_rouge_recoupe_ce_que_rallume_une_automatisation_mais_pas_un_geste_ni_une_zone_suivie():
+    """Jour rouge l'emporte (Grégory, 30/11/2026) : Puissance maximale remet à 6 h 05 un radiateur qu'elle avait coupé avant 6 h."""
+    r, mem, reg = FicheRoutine({**JOUR_ROUGE, "mode": "Automatique"}, DEFAUTS, INV_ROUGE), {}, {"mode": "Automatique"}
+    # 6 h : le radiateur de Ninon est déjà coupé (par Puissance maximale) → pas dans la photo
+    d = r.decider(obs_rouge(ninon="off"), mem, reg, a(6, 0, 3))
+    r.executee(next(x for x in d if x.get("cle") == "debut"), mem, a(6, 0, 3))
+    assert "switch.radiateur_ninon" not in mem["photo"]
+    eteint = dict(pac="off", apolline="off", piscine="off")
+
+    def rallume(user=None, **k):
+        o = obs_rouge(ninon="on", **{**eteint, **k})
+        o["etats"]["switch.radiateur_ninon"]["context"] = {"id": "x", "user_id": user, "parent_id": "y"}
+        return o
+    # 6 h 05 : rallumé par une automatisation (aucun utilisateur derrière) → recoupé aussitôt, et remis à la fin
+    x = next(x for x in r.decider(rallume(), mem, reg, a(6, 5, 3)) if x.get("cle") == "recoupe")
+    assert x["type"] == "agir" and x["etapes"] == [{"service": "switch.turn_off", "entite": "switch.radiateur_ninon"}]
+    r.executee(x, mem, a(6, 5, 3))
+    assert mem["photo"]["switch.radiateur_ninon"]["state"] == "on"
+    # délai de grâce (les clouds mettent jusqu'à une minute à suivre) : pas de second ordre tout de suite
+    assert not [x for x in r.decider(rallume(), mem, reg, a(6, 6, 3)) if x.get("cle") == "recoupe"]
+    assert [x for x in r.decider(rallume(), mem, reg, a(6, 9, 3)) if x.get("cle") == "recoupe"]
+    # geste de Grégory (depuis GM Home ou Hector) : respecté
+    assert not [x for x in r.decider(rallume(user="gregory"), mem, reg, a(7, 0, 3)) if x.get("cle") == "recoupe"]
+    # zone de la PAC suivie par sa consigne (arrêt) : laissée au maintien de la PAC (durée de dérogation), pas recoupée ici
+    assert not [x for x in r.decider(rallume(user="gregory", pac="heat"), mem, reg, a(7, 1, 3)) if x.get("cle") == "recoupe"]
+    o = rallume(pac="heat"); o["etats"]["switch.radiateur_ninon"]["state"] = "off"
+    assert not [x for x in r.decider(o, mem, reg, a(7, 2, 3)) if x.get("cle") == "recoupe"]
+    # 22 h : tout remis, radiateur de Ninon compris
+    f = next(x for x in r.decider(obs_rouge(hc=True, ninon="off", **eteint), mem, reg, a(22, 0, 3)) if x.get("cle") == "fin")
+    assert {"service": "switch.turn_on", "entite": "switch.radiateur_ninon"} in f["etapes"]

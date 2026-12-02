@@ -39,7 +39,12 @@ communs (`pilote.py`). Aucune exposition réseau : l'extension parle seulement �
   Me proposer, une proposition valable 15 min apparaît dans GM Home (et en notification Home Assistant).
 - **Un seul pilote par appareil** : priorités garde-fous > délestage > location > présence > optimisation ; une routine
   moins prioritaire ne prend pas un appareil déjà piloté (`pilotes` publié). **Chocs possibles** entre routines (y compris
-  les délestages qui tournent en automatisations) calculés et publiés (`chocs`).
+  les délestages qui tournent en automatisations) calculés et publiés (`chocs`). Dans un même niveau (0.11.0, Grégory,
+  30/11/2026) : **Jour rouge l'emporte sur Puissance maximale** (`ORDRE_DANS_NIVEAU`).
+- **Délestage tenu** (0.11.0) : pendant sa situation, une routine de niveau délestage (Jour rouge) recoupe un de ses
+  appareils rallumé par une automatisation ou une programmation (ex. Puissance maximale qui remet ce qu'elle avait coupé
+  avant 6 h) ; jamais contre un geste de Grégory (état changé par un utilisateur) ni contre son garde-fou ; l'appareil
+  recoupé est remis à la fin.
 - **Présence et absence** (0.2.0) : présence = un des téléphones cochés dans GM Home (`input_text.telephones_presence`,
   suiveurs Wi-Fi de la Freebox). Maison vide depuis `input_number.absence_delai_minutes` (30) → photo des zones de la PAC
   qui chauffent, consigne `input_number.temperature_absence_courte` (16 °C, minimum de la PAC) ; au-delà de
@@ -47,7 +52,10 @@ communs (`pilote.py`). Aucune exposition réseau : l'extension parle seulement �
   (toujours automatique ; un jour rouge en cours, après la fin du délestage). Rien en mode Location
   (`input_boolean.mode_location`) ni si un téléphone est inconnu. Mode : `input_select.strategie_presence`.
 - **Chauffe-eau au soleil** (0.1.0) : marche sur le surplus solaire (export confirmé 3 min), arrêt automatique sur import
-  ou ballon chaud, programme Tuya 22 h → 6 h gardé en filet et garanti. Réglages : `input_select.strategie_chauffe_eau`,
+  ou ballon chaud. **Heures creuses** (0.11.0, option b de Grégory du 30/11/2026, remplace le programme Tuya 22 h → 6 h, à
+  supprimer ensuite dans l'appli du fabricant) : mis en marche au début des heures creuses une fois par nuit, toujours
+  automatique, jamais pendant un délestage (attend sa fin), arrêté à la fin des heures creuses s'il a été allumé par la
+  routine ; déjà en marche (programme encore là) : rien. Réglages : `input_select.strategie_chauffe_eau`,
   `input_number.chauffe_eau_import_accepte`, `input_number.chauffe_eau_demarrages_max_par_jour`.
 - **Décisions de Grégory** : GM Home écrit `accepter:<id>`, `refuser:<id>` ou `annuler:<id>` dans
   `input_text.gm_pilote_decision` ; l'agent l'applique et le vide. Refus ou annulation : la routine se retire 1 h.
@@ -56,7 +64,7 @@ communs (`pilote.py`). Aucune exposition réseau : l'extension parle seulement �
 - **Garde-fous communs** : services `switch.turn_on/off`, `climate.set_temperature/set_hvac_mode/set_preset_mode`, une
   entité par étape, parmi les appareils déclarés par la routine ; jamais la serrure, l'alarme ni les thermostats Moes
   (`climate.thermostat_*`).
-- Tests : `python3 -m pytest tests/test_pilote.py`.
+- Tests : `python3 -m pytest tests/` (avec `pytest-asyncio` et `pytest-aiohttp`).
 ## Mode secours (1.2.0)
 Si Home Assistant ne répond plus (arrêté, bloqué au démarrage), l'agent accepte encore un jeton déjà validé dans les
 30 derniers jours (seule son empreinte SHA-256 est gardée dans `/data`), uniquement pour les gestes de secours :

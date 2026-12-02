@@ -18,6 +18,10 @@ def types(d):
     return [(x["type"], x.get("cle")) for x in d if x["type"] not in ("noter", "liberer")]
 
 
+def actions(d):
+    return [t for t in types(d) if t[0] in ("agir", "proposer")]
+
+
 # ---------------------------------------------------------------- chauffe-eau
 def obs_ce(reseau=0.0, on=False, p=0.0, hc=False, tempo="Bleu", delestage=False, rouge=False):
     e = {"switch.ce": {"state": "on" if on else "off"}, "sensor.ce_p": {"state": str(p)}, "sensor.reseau": {"state": str(reseau)}}
@@ -86,16 +90,36 @@ def test_arret_automatique_en_me_proposer_ballon_chaud_et_jour_rouge():
     assert ("agir", "ce_arret") in types(derouler(r, mem, AUTO, [(1, obs_ce(200, True, 2200, tempo="Rouge")), (4, obs_ce(200, True, 2200, tempo="Rouge"))]))
 
 
-def test_relais_heures_creuses_et_garantie():
+def test_relais_heures_creuses_et_chauffe_de_nuit():
+    """Option b de Grégory (30/11/2026) : la routine remplace le programme Tuya 22 h → 6 h."""
     r, mem = CE(), {"solaire": True, "solaire_depuis": MIDI.isoformat()}
     d = derouler(r, mem, AUTO, [(1, obs_ce(2500, True, 2200, hc=True))])
     assert not [x for x in d if x["type"] == "agir"] and not mem["solaire"]
+    soir = datetime(2026, 7, 1, 22, 0, 30, tzinfo=PARIS)
+    for reg in (AUTO, PROPOSER):   # toujours automatique (jamais sans eau chaude), même en « Me proposer »
+        mem = {}
+        d = r.decider(obs_ce(300, hc=True), mem, reg, soir)
+        x = next(x for x in d if x.get("cle") == "ce_hc")
+        assert x["type"] == "agir" and x["etapes"] == [{"service": "switch.turn_on", "entite": "switch.ce"}] and x["nuit"] == "2026-07-01"
+    r.executee(x, mem, soir)
+    # une seule fois par nuit (ex. Grégory l'éteint à 1 h : pas relancé)
+    assert not actions(r.decider(obs_ce(300, hc=True), mem, AUTO, soir + timedelta(hours=3)))
+    # 6 h : fin des heures creuses → arrêté, puisque c'est la routine qui l'a allumé
+    d = r.decider(obs_ce(300, True, 2200), mem, AUTO, soir + timedelta(hours=8))
+    assert ("agir", "ce_arret") in types(d) and "Fin des heures creuses" in next(x for x in d if x.get("cle") == "ce_arret")["texte"]
+    assert not actions(r.decider(obs_ce(300, True, 2200), mem, AUTO, soir + timedelta(hours=8, minutes=1)))   # pas deux fois
+
+
+def test_chauffe_de_nuit_attend_le_delestage_et_respecte_le_programme_encore_la():
+    r, soir = CE(), datetime(2026, 7, 1, 22, 0, 30, tzinfo=PARIS)
     mem = {}
-    assert ("agir", "ce_garantie") not in types(derouler(r, mem, AUTO, [(0, obs_ce(300, hc=True)), (10, obs_ce(300, hc=True))]))
-    d = derouler(r, mem, AUTO, [(16, obs_ce(300, hc=True))])
-    assert ("agir", "ce_garantie") in types(d)
-    r.executee(next(x for x in d if x.get("cle") == "ce_garantie"), mem, MIDI)
-    assert ("agir", "ce_garantie") not in types(derouler(r, mem, AUTO, [(20, obs_ce(300, hc=True))]))
+    assert not actions(r.decider(obs_ce(300, hc=True, delestage=True), mem, AUTO, soir))          # Puissance maximale : attendre
+    assert ("agir", "ce_hc") in types(r.decider(obs_ce(300, hc=True), mem, AUTO, soir + timedelta(minutes=20)))
+    mem = {}
+    assert not actions(r.decider(obs_ce(300, True, 2200, hc=True), mem, AUTO, soir))             # déjà allumé par le programme
+    assert mem["hc_nuit"] == "2026-07-01" and not mem.get("hc_marche")
+    assert not actions(r.decider(obs_ce(300, True, 2200), mem, AUTO, soir + timedelta(hours=8)))  # 6 h : le programme l'arrête lui-même
+    assert not [x for x in r.decider(obs_ce(300, hc=True), {}, {**AUTO, "mode": "Désactivé"}, soir) if x["type"] == "agir"]
 
 
 # ---------------------------------------------------------------- présence
@@ -285,9 +309,14 @@ def test_programmations_observees_et_chocs():
     prog = [{"entite": "switch.chauffe_eau_interrupteur_1", "nom": "Chauffe-eau", "etat": "on", "heure": "22:00", "jours": 7}]
     chocs = analyser_chocs([ChauffeEau(DEFAUTS)], {}, prog)
     c = next(c for c in chocs if "chauffe_eau" in c["routines"] and c["exterieur"])
-    assert c["gagnant"] is None and c["noms"][1] == "Programmation « Chauffe-eau »" and c["prevu"]   # filet Tuya voulu
+    # depuis le 30/11/2026 la routine chauffe elle-même la nuit : le programme Tuya n'est plus voulu, il est à supprimer
+    assert c["gagnant"] is None and c["noms"][1] == "Programmation « Chauffe-eau »" and not c["prevu"]
     assert not analyser_chocs([Presence(DEFAUTS)], {}, [{**prog[0], "entite": "climate.maison_room_0_climatisation"}])[-1]["prevu"]
     assert next(c for c in chocs if "jour_rouge" in c["routines"] and c["exterieur"])["gagnant"] is None
+    # Jour rouge l'emporte sur Puissance maximale (Grégory, 30/11/2026) : plus d'égalité entre les deux délestages
+    etats = {"input_text.ordre_de_delestage_1": {"state": "switch.chauffe_eau_interrupteur_1,climate.chambre_apolline"}}
+    c = next(c for c in analyser_chocs([], etats) if set(c["routines"]) == {"jour_rouge", "puissance_maximale"})
+    assert c["gagnant"] == "jour_rouge" and c["appareils"] == ["climate.chambre_apolline", "switch.chauffe_eau_interrupteur_1"]
 
 
 async def test_boucle_releve_programmations(tmp_path):

@@ -23,6 +23,13 @@ FUSEAU = ZoneInfo("Europe/Paris")
 DUREE_PROPOSITION = timedelta(minutes=15)
 # Qui l'emporte en cas de choc (le plus petit gagne) — décision de Grégory du 30/11/2026
 PRIORITES = {"garde-fous": 1, "delestage": 2, "location": 3, "presence": 4, "optimisation": 5}
+# Ordre à l'intérieur d'un même niveau : « Jour rouge l'emporte sur Puissance maximale » (Grégory, 30/11/2026). Sans
+# cet ordre, les deux délestages étaient « à égalité » : un choc à trancher sur tous les appareils de chauffage.
+ORDRE_DANS_NIVEAU = {"jour_rouge": 0, "puissance_maximale": 1}
+
+
+def priorite_de(niveau, ident) -> float:
+    return PRIORITES[niveau] + ORDRE_DANS_NIVEAU.get(ident, 0) / 10
 
 
 def _depuis(mem: dict, cle: str, condition: bool, maintenant: datetime) -> timedelta:
@@ -151,8 +158,8 @@ class Routine:
         self.opt = options
 
     @property
-    def priorite(self) -> int:
-        return PRIORITES[self.niveau]
+    def priorite(self) -> float:
+        return priorite_de(self.niveau, self.id)
 
     def appareils(self) -> list:
         return []
@@ -194,12 +201,15 @@ class Routine:
 
 # ---------------------------------------------------------------------------------------------------------------
 class ChauffeEau(Routine):
-    """Brique « surplus solaire » appliquée au chauffe-eau (2,2 kW, programme Tuya 22 h → 6 h gardé en filet).
+    """Brique « surplus solaire » appliquée au chauffe-eau (2,2 kW), et chauffe des heures creuses.
 
     - Marche en heures pleines si la maison renvoie au réseau assez de courant pour que la chauffe n'importe pas plus
       que « import accepté », pendant 3 min. Arrêt (seulement si c'est la routine qui l'a allumé, toujours automatique)
       quand l'import dépasse ce seuil 3 min (après 10 min de marche ; tout de suite un jour rouge) ou ballon chaud.
-    - Garantie « jamais sans eau chaude » : arrêté 15 à 30 min après le début des heures creuses → remis en marche.
+    - Heures creuses (option b de Grégory, 30/11/2026 : remplace le programme Tuya 22 h → 6 h, à supprimer dans l'appli
+      du fabricant) : mis en marche au début des heures creuses, une fois par nuit, toujours automatique (« jamais sans
+      eau chaude ») ; jamais pendant un délestage (attend sa fin) ; arrêté à la fin des heures creuses s'il a été allumé
+      par la routine. Déjà allumé (programme encore là) : rien à faire.
     - Garde-fous : démarrages par jour, 10 min d'arrêt minimal, jamais pendant un délestage, pas de relance si le ballon
       a été trouvé chaud depuis moins de 3 h.
     """
@@ -221,8 +231,8 @@ class ChauffeEau(Routine):
         return [self.opt["chauffe_eau_interrupteur"]]
 
     def programmations_prevues(self):
-        """Le programme Tuya 22 h → 6 h reste voulu : c'est le filet « jamais sans eau chaude »."""
-        return [self.opt["chauffe_eau_interrupteur"]]
+        """Plus de programme voulu à côté : la routine chauffe elle-même en heures creuses (30/11/2026)."""
+        return []
 
     def observer(self, obs):
         e, o = obs["etats"], self.opt
@@ -278,17 +288,21 @@ class ChauffeEau(Routine):
             mem.pop("_surplus_depuis", None)
             return d + self._retirer("ce_solaire", "ce_garantie")
 
-        # 2. Garantie heures creuses
-        debut_hc = _depuis(mem, "_hc_depuis", obs["heures_creuses"], maintenant)
+        # 2. Heures creuses : la routine chauffe le ballon (une fois par nuit ; la nuit de 22 h → 6 h porte la date du soir)
         if obs["heures_creuses"]:
             mem.pop("_surplus_depuis", None)
-            if timedelta(minutes=15) <= debut_hc <= timedelta(minutes=30) and not allume and not bloque and mem.get("garantie_le") != jour:
-                x = marche("Chauffe-eau arrêté en heures creuses : remis en marche (jamais sans eau chaude)", "ce_garantie")
-                x.pop("prendre")
-                d.append(x)
-            elif allume or debut_hc > timedelta(minutes=30):
-                d += self._retirer("ce_garantie")
-            return d + self._retirer("ce_solaire")
+            nuit = (maintenant - timedelta(hours=12)).date().isoformat()
+            if mem.get("hc_nuit") != nuit:
+                if allume:
+                    mem["hc_nuit"] = nuit   # déjà en marche (programme du fabricant encore là, ou geste) : rien à faire
+                elif not bloque:
+                    d.append(self._decision(mode, "ce_hc", "Heures creuses : chauffe-eau en marche", [{"service": "switch.turn_on", "entite": ent}],
+                                            [{"service": "switch.turn_off", "entite": ent}], auto=True, prendre=[ent], nuit=nuit))
+            return d + self._retirer("ce_solaire", "ce_garantie")
+        # Fin des heures creuses : arrêt s'il a été allumé par la routine (jamais de chauffe en heures pleines sans soleil)
+        if mem.pop("hc_marche", False):
+            d.append(arret("Fin des heures creuses : chauffe-eau arrêté") if allume else {"type": "liberer", "routine": self.id, "liberer": [ent]})
+            return d
 
         # 3. Surplus solaire en heures pleines
         seuil = mem.get("puissance_ballon", 2200) - import_accepte + self.MARGE_W
@@ -313,8 +327,8 @@ class ChauffeEau(Routine):
         elif cle == "ce_arret":
             mem.update(solaire=False, arret_le=maintenant.isoformat())
             mem.pop("_import_depuis", None)
-        elif cle == "ce_garantie":
-            mem["garantie_le"] = maintenant.date().isoformat()
+        elif cle == "ce_hc":
+            mem.update(hc_nuit=decision.get("nuit"), hc_marche=True)
 
     def annulee(self, decision, mem, maintenant):
         super().annulee(decision, mem, maintenant)
@@ -488,8 +502,8 @@ JOUR_ROUGE = ["climate.maison_room_0_climatisation", "climate.maison_room_1_clim
 
 def externes(etats) -> list:
     ordre = ",".join((etats.get(f"input_text.ordre_de_delestage_{i}") or {}).get("state") or "" for i in (1, 2, 3))
-    return [{"id": "jour_rouge", "nom": "Jour rouge", "priorite": PRIORITES["delestage"], "appareils": JOUR_ROUGE},
-            {"id": "puissance_maximale", "nom": "Puissance maximale", "priorite": PRIORITES["delestage"],
+    return [{"id": "jour_rouge", "nom": "Jour rouge", "priorite": priorite_de("delestage", "jour_rouge"), "appareils": JOUR_ROUGE},
+            {"id": "puissance_maximale", "nom": "Puissance maximale", "priorite": priorite_de("delestage", "puissance_maximale"),
              "appareils": [x.strip() for x in ordre.split(",") if "." in x]}]
 
 
