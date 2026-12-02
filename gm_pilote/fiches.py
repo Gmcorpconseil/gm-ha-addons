@@ -15,7 +15,7 @@ from routines import GRACE, MODES, PRIORITES, Routine, _date, _depuis, _nombre, 
 JOURS = ["lun", "mar", "mer", "jeu", "ven", "sam", "dim"]
 TYPES = ("chauffage", "pac", "radiateur", "chauffe-eau", "volet", "eclairage", "prise", "piscine")
 BRIQUES_SITUATION = ("horaire", "tempo", "presence", "location", "surplus", "prevision_solaire", "temperature", "etat",
-                     "routine", "mode_maison", "une_de")
+                     "routine", "mode_maison", "mesure", "une_de")
 BRIQUES_ACTION = ("allumer", "eteindre", "arreter_chauffage", "mode_chauffage", "consigne", "volet", "rappeler")
 MODES_MAISON = ("occupee", "vide", "absence_longue", "location", "jour_rouge", "delestage")
 ANTICIPATION = timedelta(hours=20)
@@ -51,6 +51,8 @@ def type_appareil(entite: str, nom: str, piece: str | None, interdits=()) -> str
 def resoudre(selecteur: dict, inventaire: dict) -> list:
     """Appareils réellement désignés par un sélecteur (triés). `inventaire` : {entité: {nom, piece, etage, type}}."""
     sel = selecteur or {}
+    if not any(sel.get(k) for k in ("type", "seulement", "pieces", "etage")):
+        return []  # sélecteur vide : aucun appareil (jamais « tous »)
     if sel.get("seulement"):
         base = [e for e in sel["seulement"] if e in inventaire and inventaire[e].get("type")]
     else:
@@ -139,6 +141,9 @@ def verifier_fiche(f: dict, interdits=()) -> list:
                 r.append(f"{ou} : horaire HH:MM attendu")
             elif b["brique"] == "mode_maison" and b.get("est") not in MODES_MAISON:
                 r.append(f"{ou} : mode de la maison inconnu")
+            elif b["brique"] == "mesure" and (not re.match(r"^sensor\.[a-z0-9_]+$", str(b.get("capteur", "")))
+                                              or (b.get("au_dessus") is None and b.get("sous") is None)):
+                r.append(f"{ou} : mesure — capteur (sensor.…) et seuil (au_dessus ou sous) attendus")
     situations(f.get("quand"), "quand")
     situations(f.get("seulement_si"), "seulement si")
     if not f.get("quand"):
@@ -216,6 +221,11 @@ class FicheRoutine(Routine):
             return (sous is None or v < float(sous)) and (dessus is None or v > float(dessus))
         if t == "etat":
             return etat(b.get("appareil")) == b.get("egal")
+        if t == "mesure":  # un capteur numérique au-dessus / au-dessous d'une valeur (ex. dépense du jour > 9 €), depuis N min
+            v = _nombre(etat(b.get("capteur")))
+            sous, dessus = _valeur(b.get("sous"), reg), _valeur(b.get("au_dessus"), reg)
+            ok = v is not None and (sous is None or v < float(sous)) and (dessus is None or v > float(dessus))
+            return ok and _depuis(mem, f"_brique_{i}", ok, maintenant) >= timedelta(minutes=float(_valeur(b.get("depuis_min", 0), reg) or 0))
         if t == "routine":
             return (b.get("id") in obs.get("en_cours", set())) == bool(b.get("en_cours", True))
         if t == "mode_maison":

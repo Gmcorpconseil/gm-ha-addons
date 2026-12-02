@@ -50,6 +50,8 @@ def entites_utiles(fiche, opt, etats):
             ents.add(opt["puissance_reseau"])
         elif t == "etat" and b.get("appareil"):
             ents.add(b["appareil"])
+        elif t == "mesure" and b.get("capteur"):
+            ents.add(b["capteur"])
         elif t == "temperature":
             ents |= {opt["sonde_exterieure"], opt["sonde_piscine"]}
         elif t == "prevision_solaire":

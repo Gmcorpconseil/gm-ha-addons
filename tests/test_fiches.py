@@ -301,3 +301,20 @@ def test_jour_rouge_recoupe_ce_que_rallume_une_automatisation_mais_pas_un_geste_
     # 22 h : tout remis, radiateur de Ninon compris
     f = next(x for x in r.decider(obs_rouge(hc=True, ninon="off", **eteint), mem, reg, a(22, 0, 3)) if x.get("cle") == "fin")
     assert {"service": "switch.turn_on", "entite": "switch.radiateur_ninon"} in f["etapes"]
+
+
+def test_mesure_et_rappel_depense_du_jour():
+    f = {"id": "alerte_depense", "nom": "Alerte dépense électricité", "icone": "💶", "niveau": "optimisation", "mode": "Automatique",
+         "reglages": {"seuil": {"nom": "Seuil dépense", "valeur": 9, "unite": "€", "min": 1, "max": 50, "pas": 0.5}},
+         "quand": [{"brique": "mesure", "capteur": "sensor.depense_electricite_du_jour", "au_dessus": "{seuil}"}],
+         "faire": [{"brique": "rappeler", "message": "La dépense d'électricité du jour dépasse le seuil"}], "a_la_fin": "rien"}
+    assert verifier_fiche(f, INTERDITS) == []
+    assert verifier_fiche({**f, "quand": [{"brique": "mesure", "capteur": "lock.x", "au_dessus": 3}]}, INTERDITS)
+    r, mem = FicheRoutine(f, DEFAUTS, INV), {}
+    o = obs(); o["etats"]["sensor.depense_electricite_du_jour"] = {"state": "8.40"}
+    assert not [x for x in r.decider(o, mem, {"mode": "Automatique"}, a(18)) if x["type"] != "retirer"]   # 8,40 € : rien
+    o["etats"]["sensor.depense_electricite_du_jour"] = {"state": "9.12"}
+    d = r.decider(o, mem, {"mode": "Automatique"}, a(19))
+    assert [x["type"] for x in d] == ["rappeler"] and "dépasse" in d[0]["texte"]
+    assert not [x for x in r.decider(o, mem, {"mode": "Automatique"}, a(20)) if x["type"] == "rappeler"]   # une fois par jour
+    assert resoudre({}, INV) == [] and resoudre(None, INV) == []                                              # jamais « tous »
