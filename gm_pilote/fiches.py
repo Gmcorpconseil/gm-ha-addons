@@ -10,7 +10,7 @@ Fiche de nuit en « Me proposer » : la proposition est faite **à l'avance** (d
 import re
 from datetime import datetime, timedelta
 
-from routines import MODES, PRIORITES, Routine, _date, _depuis, _nombre, etapes_consigne, maintenir, photo_appareil, restaurer_appareil
+from routines import GRACE, MODES, PRIORITES, Routine, _date, _depuis, _nombre, etapes_consigne, maintenir, photo_appareil, restaurer_appareil
 
 JOURS = ["lun", "mar", "mer", "jeu", "ven", "sam", "dim"]
 TYPES = ("chauffage", "pac", "radiateur", "chauffe-eau", "volet", "eclairage", "prise", "piscine")
@@ -303,6 +303,32 @@ class FicheRoutine(Routine):
         return [self._decision("Automatique", "garde_fou", f"{self.nom} : garde-fou, remis en chauffe à {nombre_fr(mini + 1)} °C ({', '.join(pieces)})",
                                etapes, None, auto=True, cibles=cibles)]
 
+    def _recouper(self, obs, mem, reg, maintenant):
+        """Délestage en cours (Jour rouge) : un de ses appareils rallumé par une AUTOMATISATION ou une PROGRAMMATION est
+        recoupé aussitôt — ex. Puissance maximale qui remet un radiateur qu'elle avait coupé avant 6 h, ou l'appli d'un
+        fabricant. Jour rouge l'emporte (Grégory, 30/11/2026). Complète `maintenir` (zones de la PAC suivies par leur
+        consigne, avec la durée de dérogation pour un geste) : ici seulement les appareils sans consigne suivie
+        (interrupteurs, et zones déjà arrêtées à 6 h). Jamais contre un geste de Grégory (état changé par un utilisateur),
+        ni pendant le délai de grâce qui suit une action. L'appareil recoupé entre dans la photo : remis à la fin."""
+        if self.niveau != "delestage":
+            return []
+        e, suivies, agi = obs["etats"], set(mem.get("cibles") or {}), mem.get("agi_le") or {}
+        etapes, photo, _ = self._etapes(obs, reg)
+        garder = []
+        for x in etapes:
+            ent = x["entite"]
+            if ent in suivies or ((e.get(ent) or {}).get("context") or {}).get("user_id"):
+                continue
+            if agi.get(ent) and maintenant - datetime.fromisoformat(agi[ent]) < GRACE:
+                continue
+            garder.append(x)
+        if not garder:
+            return []
+        ents = sorted({x["entite"] for x in garder})
+        noms = ", ".join((self.inventaire.get(x) or {}).get("nom") or x for x in ents)
+        return [self._decision("Automatique", "recoupe", f"{self.nom} : recoupé, rallumé pendant le délestage ({noms})", garder, None,
+                               auto=True, prendre=ents, photo={k: v for k, v in photo.items() if k in ents})]
+
     @staticmethod
     def restaurer(photo):
         return [x for ent, p in (photo or {}).items() for x in restaurer_appareil(ent, p)]
@@ -323,7 +349,9 @@ class FicheRoutine(Routine):
             depasse = duree_max and maintenant - _date(mem, "debut") > timedelta(hours=duree_max)
             if dans and mode != "Désactivé" and not depasse:
                 gf_d = self._garde_fou(obs, mem, reg)
-                return d + gf_d + (maintenir(self, obs["etats"], mem, maintenant, obs.get("duree_derogation_h", 2)) if not gf_d else [])
+                if gf_d:
+                    return d + gf_d
+                return d + maintenir(self, obs["etats"], mem, maintenant, obs.get("duree_derogation_h", 2)) + self._recouper(obs, mem, reg, maintenant)
             if self.fiche.get("a_la_fin", "remettre_comme_avant") == "rien":
                 return [{"type": "liberer", "routine": self.id, "cle": "fin", "liberer": list(mem.get("photo") or {})}]
             if bloque:
@@ -382,6 +410,9 @@ class FicheRoutine(Routine):
                        cibles=decision.get("cibles") or {}, gestes={})
         elif cle == "garde_fou":
             mem.setdefault("cibles", {}).update(decision.get("cibles") or {})
+        elif cle == "recoupe":
+            for k, v in (decision.get("photo") or {}).items():
+                mem.setdefault("photo", {}).setdefault(k, v)   # l'état d'avant le délestage, s'il était déjà connu, est gardé
         elif cle == "fin":
             finies = (mem.get("finies") or [])[-10:]
             if self._horaire() and mem.get("occ"):
