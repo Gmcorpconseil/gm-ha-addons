@@ -346,6 +346,8 @@ class Presence(Routine):
         "courte": ("input_number.temperature_absence_courte", 16.0),
         "longue_h": ("input_number.absence_longue_heures", 12.0),
     }
+    # Plage de nuit (02/12/2026) : un téléphone qui quitte le Wi-Fi la nuit (veille, batterie vide) ne compte pas comme un départ
+    NUIT = ("input_datetime.presence_nuit_debut", "input_datetime.presence_nuit_fin")
     TELEPHONES = "input_text.telephones_presence"
     LOCATION = "input_boolean.mode_location"
 
@@ -389,9 +391,19 @@ class Presence(Routine):
         if any(s not in ("home", "not_home") for s in tels.values()):
             return []  # téléphone inconnu ou Freebox en panne : on ne décide rien
         absent = all(s == "not_home" for s in tels.values())
+        if absent and not mem.get("_absent") and self._la_nuit(etats, maintenant):
+            absent = False  # départ « de nuit » : pas compté (une absence commencée avant la nuit, elle, continue)
         duree = _depuis(mem, "_absent", absent, maintenant)
+        # Alertes de départ et de retour pour Hector (journal : « depart » / « retour »), même sans action
+        if not absent and mem.get("depart_le"):
+            depuis = maintenant - datetime.fromisoformat(mem.pop("depart_le"))
+            h, mn = int(depuis.total_seconds() // 3600), int(depuis.total_seconds() % 3600 // 60)
+            retour_note = {"type": "noter", "routine": self.id, "cle": "retour",
+                           "texte": f"Retour à la maison (absence de {f'{h} h ' if h else ''}{mn} min depuis le départ constaté)"}
+        else:
+            retour_note = None
         if not absent:
-            d = self._retirer("pr_baisse", "pr_horsgel")
+            d = self._retirer("pr_baisse", "pr_horsgel") + ([retour_note] if retour_note else [])
             if mem.get("horsgel") or (mem.get("baisse") and not rouge):
                 d.append(retour("Retour à la maison : chauffage remis comme avant l'absence", avec_zones=not rouge))
             return d
@@ -416,12 +428,32 @@ class Presence(Routine):
                 inverse = self._restaurer({"photo": photo})
                 d.append(self._decision(mode, "pr_baisse", f"Maison vide depuis {int(duree.total_seconds() // 60)} min : chauffage à {courte:g} °C",
                                         etapes, inverse, prendre=list(photo), photo=photo, cibles=cibles))
+        if not mem.get("depart_le"):
+            mem["depart_le"] = maintenant.isoformat()
+            baisse = next((x for x in d if x.get("cle") == "pr_baisse"), None)
+            chauffe = [z for z in self.opt["zones_pac"] if (etats.get(z) or {}).get("state") in ("heat", "auto")]
+            suite = ("chauffage baissé à " + f"{courte:g} °C" if baisse and baisse["type"] == "agir" else
+                     "baisse du chauffage proposée (mode Me proposer)" if baisse else
+                     "déjà en absence" if mem.get("baisse") else
+                     "jour rouge : chauffage déjà coupé" if rouge else
+                     "rien à baisser (zones de la PAC à l'arrêt)" if not chauffe else "consignes déjà basses")
+            d.append({"type": "noter", "routine": self.id, "cle": "depart",
+                      "texte": f"Maison vide depuis {int(duree.total_seconds() // 60)} min : {suite}"})
         if not mem.get("horsgel") and duree >= timedelta(hours=reg.get("longue_h", 12)):
             pa = self.opt["pac_absence"]
             if (etats.get(pa) or {}).get("state") == "off":
                 d.append(self._decision(mode, "pr_horsgel", f"Maison vide depuis plus de {reg.get('longue_h', 12):g} h : PAC en hors-gel",
                                         [{"service": "switch.turn_on", "entite": pa}], [{"service": "switch.turn_off", "entite": pa}], prendre=[pa]))
         return d
+
+    def _la_nuit(self, etats, maintenant):
+        try:
+            de, a = ((etats.get(x) or {}).get("state") or "" for x in self.NUIT)
+            m = maintenant.hour * 60 + maintenant.minute
+            d0 = int(de[:2]) * 60 + int(de[3:5]); a0 = int(a[:2]) * 60 + int(a[3:5])
+        except (ValueError, TypeError):
+            return False  # plage non réglée : pas de plage de nuit
+        return d0 <= m < a0 if d0 < a0 else (m >= d0 or m < a0)
 
     def executee(self, decision, mem, maintenant):
         cle = decision.get("cle")

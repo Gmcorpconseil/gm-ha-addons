@@ -22,7 +22,7 @@ import atelier
 from fiches import FICHES_PAR_DEFAUT, FicheRoutine, type_appareil, verifier_fiche
 from routines import compagnon_prog, DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
@@ -603,7 +603,7 @@ class Pilote:
                         routine.executee(d, mem, maintenant)
                         await self.refleter_indicateur(routine, d)
                 elif d["type"] == "noter":
-                    await self.noter(maintenant, routine.id, d["texte"])
+                    await self.noter(maintenant, routine.id, d["texte"], **({"cle": d["cle"]} if d.get("cle") else {}))
                 elif d["type"] == "rappeler":  # rappel pour Grégory seulement (préconisation)
                     await self.noter(maintenant, routine.id, f"Rappel : {d['texte']}")
                     try:

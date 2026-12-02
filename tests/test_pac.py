@@ -116,3 +116,41 @@ async def test_duree_de_derogation_recopiee_et_interrupteur_prog_permis(tmp_path
     pres = p._routine("presence")
     assert p.controler(pres, [{"service": "switch.turn_off", "entite": P}]) is None
     assert p.controler(pres, [{"service": "switch.turn_off", "entite": "switch.maison_room_9_mode_prog"}]) is not None
+
+
+def _obs_nuit(**k):
+    o = obs(**k)
+    o["etats"]["input_datetime.presence_nuit_debut"] = {"state": "23:00:00"}
+    o["etats"]["input_datetime.presence_nuit_fin"] = {"state": "07:00:00"}
+    return o
+
+
+def test_alertes_de_depart_et_de_retour_meme_sans_action():
+    r, mem, reg = Presence(OPT), {}, {"mode": "Me proposer", "delai_min": 30, "courte": 16, "longue_h": 12}
+    r.decider(_obs_nuit(hvac="off"), mem, reg, t(9))
+    d = r.decider(_obs_nuit(hvac="off"), mem, reg, t(9, 31))
+    n = next(x for x in d if x.get("cle") == "depart")
+    assert n["type"] == "noter" and n["texte"] == "Maison vide depuis 31 min : rien à baisser (zones de la PAC à l'arrêt)"
+    assert not [x for x in r.decider(_obs_nuit(hvac="off"), mem, reg, t(10)) if x.get("cle") == "depart"]   # une seule fois
+    d = r.decider(_obs_nuit(hvac="off", tel="home"), mem, reg, t(11, 22))
+    assert next(x for x in d if x.get("cle") == "retour")["texte"] == "Retour à la maison (absence de 1 h 51 min depuis le départ constaté)"
+    # zone qui chauffe, mode « Me proposer » : la note dit que la baisse est proposée
+    mem = {}
+    r.decider(_obs_nuit(), mem, reg, t(14, 40))
+    d = r.decider(_obs_nuit(), mem, reg, t(15, 11))
+    assert "baisse du chauffage proposée" in next(x for x in d if x.get("cle") == "depart")["texte"]
+
+
+def test_plage_de_nuit_un_telephone_qui_s_eteint_n_est_pas_un_depart():
+    r, mem, reg = Presence(OPT), {}, {"mode": "Automatique", "delai_min": 30, "courte": 16, "longue_h": 12}
+    for h, m in ((23, 14), (23, 50), (2, 0)):
+        d = r.decider(_obs_nuit(), mem, reg, t(h, m) if h >= 12 else t(h, m, 3))
+        assert not [x for x in d if x.get("cle") in ("depart", "pr_baisse") and x["type"] != "retirer"]
+    # à 7 h la plage est finie : le compte démarre (téléphone toujours éteint)
+    r.decider(_obs_nuit(), mem, reg, t(7, 0, 3))
+    assert [x for x in r.decider(_obs_nuit(), mem, reg, t(7, 31, 3)) if x.get("cle") == "depart"]
+    # une absence commencée avant la nuit continue la nuit
+    mem = {}
+    r.decider(_obs_nuit(), mem, reg, t(22, 0))
+    d = r.decider(_obs_nuit(), mem, reg, t(23, 30))
+    assert [x for x in d if x.get("cle") == "pr_baisse"]
