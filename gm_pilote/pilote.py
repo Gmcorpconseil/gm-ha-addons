@@ -22,13 +22,13 @@ import atelier
 from fiches import FICHES_PAR_DEFAUT, FicheRoutine, type_appareil, verifier_fiche
 from routines import compagnon_prog, DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
 ENTITE_DECISION = "input_text.gm_pilote_decision"
 SERVICES_AUTORISES = {"switch.turn_on", "switch.turn_off", "light.turn_on", "light.turn_off", "climate.set_temperature",
-                      "climate.set_hvac_mode", "climate.set_preset_mode", "cover.open_cover", "cover.close_cover", "cover.set_cover_position"}
+                      "climate.set_hvac_mode", "climate.set_preset_mode", "cover.open_cover", "cover.close_cover", "cover.set_cover_position", "input_boolean.turn_off"}
 INTERDITS = ("lock.", "alarm_control_panel.", "climate.thermostat_")  # serrure, alarme, thermostats Moes de secours
 JOURNAL_PUBLIE = 30
 DEFAUTS = {
@@ -272,6 +272,7 @@ class Pilote:
         """Raison du refus, ou None si toutes les étapes sont permises."""
         permis = set(routine.appareils()) | set((getattr(routine, "fiche", None) and self._mem(routine).get("photo") or {}))
         permis |= {c for c in map(compagnon_prog, permis) if c}   # interrupteur « Mode Prog » des zones de la PAC pilotées
+        permis |= set(routine.indicateurs())
         for e in etapes:
             s, ent = e["service"], e["entite"]
             if s not in SERVICES_AUTORISES or ent.startswith(INTERDITS) or s.split(".")[0] != ent.split(".")[0] or ent not in permis:

@@ -154,3 +154,39 @@ def test_plage_de_nuit_un_telephone_qui_s_eteint_n_est_pas_un_depart():
     r.decider(_obs_nuit(), mem, reg, t(22, 0))
     d = r.decider(_obs_nuit(), mem, reg, t(23, 30))
     assert [x for x in d if x.get("cle") == "pr_baisse"]
+
+
+def _obs_decl(etat_decl, depuis, **k):
+    o = _obs_nuit(**k)
+    o["etats"]["input_boolean.absence_declaree"] = {"state": etat_decl, "last_changed": depuis.isoformat()}
+    return o
+
+
+def test_je_pars_depart_immediat_puis_retour_du_telephone():
+    r, mem, reg = Presence(OPT), {}, {"mode": "Automatique", "delai_min": 30, "courte": 16, "longue_h": 12}
+    # 9 h : « je pars » ; le téléphone est encore sur le Wi-Fi le temps de sortir → départ tout de suite, chauffage baissé
+    d = r.decider(_obs_decl("on", t(9), tel="home"), mem, reg, t(9, 0))
+    assert next(x for x in d if x.get("cle") == "depart")["texte"].startswith("Départ déclaré (« je pars ») : chauffage baissé")
+    b = next(x for x in d if x.get("cle") == "pr_baisse"); r.executee(b, mem, t(9, 0))
+    r.decider(_obs_decl("on", t(9)), mem, reg, t(9, 5))                  # téléphone parti
+    d = r.decider(_obs_decl("on", t(9), tel="home"), mem, reg, t(11))     # revenu : fin de la déclaration + retour
+    f = next(x for x in d if x.get("cle") == "declaration_fin")
+    assert f["etapes"] == [{"service": "input_boolean.turn_off", "entite": "input_boolean.absence_declaree"}]
+    assert [x for x in d if x.get("cle") == "pr_retour"] and [x for x in d if x.get("cle") == "retour"]
+    r.executee(f, mem, t(11))
+    r.decider(_obs_decl("off", t(11), tel="home"), mem, reg, t(11, 1))
+    assert not mem.get("rentre_le")                                      # fin automatique : pas un « je suis rentré »
+
+
+def test_je_pars_annule_si_le_telephone_reste_et_je_suis_rentre_sans_telephone():
+    r, mem, reg = Presence(OPT), {}, {"mode": "Automatique", "delai_min": 30, "courte": 16, "longue_h": 12}
+    r.decider(_obs_decl("on", t(9), tel="home"), mem, reg, t(9, 0))
+    d = r.decider(_obs_decl("on", t(9), tel="home"), mem, reg, t(9, 16))
+    assert "annulé" in next(x for x in d if x.get("cle") == "declaration_fin")["texte"]
+    # « je suis rentré » alors que le téléphone (batterie vide) n'est pas sur le Wi-Fi : présent 12 h
+    mem = {}
+    r.decider(_obs_decl("on", t(14)), mem, reg, t(14, 0))
+    r.decider(_obs_decl("on", t(14)), mem, reg, t(15, 0))
+    d = r.decider(_obs_decl("off", t(18)), mem, reg, t(18, 0))
+    assert [x for x in d if x.get("cle") == "retour"] and mem.get("rentre_le")
+    assert not [x for x in r.decider(_obs_decl("off", t(18)), mem, reg, t(21, 0)) if x.get("cle") == "depart"]

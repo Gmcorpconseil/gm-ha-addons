@@ -164,6 +164,10 @@ class Routine:
     def appareils(self) -> list:
         return []
 
+    def indicateurs(self) -> list:
+        """Interrupteurs internes (input_boolean) que la routine peut basculer elle-même (ex. absence déclarée)."""
+        return []
+
     def programmations_prevues(self) -> list:
         """Appareils dont la programmation de l'appli du fabricant est voulue à côté de la routine (filet de sécurité)."""
         return []
@@ -362,6 +366,33 @@ class Presence(Routine):
     }
     # Plage de nuit (02/12/2026) : un téléphone qui quitte le Wi-Fi la nuit (veille, batterie vide) ne compte pas comme un départ
     NUIT = ("input_datetime.presence_nuit_debut", "input_datetime.presence_nuit_fin")
+    # Absence déclarée (« je pars » / « je suis rentré », micro de GM Home ou Hector — décision de Grégory, 03/12/2026)
+    DECLARATION = "input_boolean.absence_declaree"
+    ANNULATION = timedelta(minutes=15)   # « je pars » mais un téléphone toujours à la maison 15 min après : annulé
+    RETOUR_DECLARE = timedelta(hours=12)  # « je suis rentré » : présent 12 h même si aucun téléphone ne se reconnecte
+
+    def indicateurs(self):
+        return [self.DECLARATION]
+
+    def _declaration(self, etats, mem, maintenant):
+        """'parti' (avec l'heure), 'rentre' (« je suis rentré » depuis moins de 12 h) ou None."""
+        s = etats.get(self.DECLARATION) or {}
+        etat, depuis = s.get("state"), s.get("last_changed")
+        try:
+            depuis = datetime.fromisoformat(depuis) if depuis else maintenant
+        except ValueError:
+            depuis = maintenant
+        prec, mem["declaration_prec"] = mem.get("declaration_prec"), etat
+        if etat == "on":
+            mem.pop("rentre_le", None)
+            return "parti", depuis
+        mem.pop("declare_vu_parti", None)
+        if prec == "on" and etat == "off" and not mem.pop("fin_auto", False):
+            mem["rentre_le"] = maintenant.isoformat()   # « je suis rentré » dit par Grégory
+        if mem.get("rentre_le") and maintenant - datetime.fromisoformat(mem["rentre_le"]) < self.RETOUR_DECLARE:
+            return "rentre", None
+        mem.pop("rentre_le", None)
+        return None, None
     TELEPHONES = "input_text.telephones_presence"
     LOCATION = "input_boolean.mode_location"
 
@@ -405,7 +436,24 @@ class Presence(Routine):
         if any(s not in ("home", "not_home") for s in tels.values()):
             return []  # téléphone inconnu ou Freebox en panne : on ne décide rien
         absent = all(s == "not_home" for s in tels.values())
-        if absent and not mem.get("_absent") and self._la_nuit(etats, maintenant):
+        declaration, declare_le = self._declaration(etats, mem, maintenant)
+        fin_declaration = []
+        if declaration == "parti":
+            fin = lambda texte: {"type": "agir", "routine": self.id, "cle": "declaration_fin", "texte": texte,  # noqa: E731
+                                 "etapes": [{"service": "input_boolean.turn_off", "entite": self.DECLARATION}], "inverse": None}
+            if absent:
+                mem["declare_vu_parti"] = True
+            elif mem.get("declare_vu_parti"):
+                fin_declaration.append(fin("Téléphone revenu à la maison : absence déclarée terminée"))
+            elif maintenant - declare_le >= self.ANNULATION:
+                fin_declaration.append(fin("« Je pars » annulé : un téléphone est toujours à la maison 15 min après"))
+            else:
+                absent = True   # le temps de sortir : le téléphone est encore sur le Wi-Fi
+            if absent and not mem.get("_absent"):   # départ déclaré : pas d'attente du délai
+                mem["_absent"] = (maintenant - timedelta(minutes=reg.get("delai_min", 30))).isoformat()
+        elif declaration == "rentre":
+            absent = False
+        if absent and not mem.get("_absent") and declaration != "parti" and self._la_nuit(etats, maintenant):
             absent = False  # départ « de nuit » : pas compté (une absence commencée avant la nuit, elle, continue)
         duree = _depuis(mem, "_absent", absent, maintenant)
         # Alertes de départ et de retour pour Hector (journal : « depart » / « retour »), même sans action
@@ -417,7 +465,7 @@ class Presence(Routine):
         else:
             retour_note = None
         if not absent:
-            d = self._retirer("pr_baisse", "pr_horsgel") + ([retour_note] if retour_note else [])
+            d = fin_declaration + self._retirer("pr_baisse", "pr_horsgel") + ([retour_note] if retour_note else [])
             if mem.get("horsgel") or (mem.get("baisse") and not rouge):
                 d.append(retour("Retour à la maison : chauffage remis comme avant l'absence", avec_zones=not rouge))
             return d
@@ -452,7 +500,8 @@ class Presence(Routine):
                      "jour rouge : chauffage déjà coupé" if rouge else
                      "rien à baisser (zones de la PAC à l'arrêt)" if not chauffe else "consignes déjà basses")
             d.append({"type": "noter", "routine": self.id, "cle": "depart",
-                      "texte": f"Maison vide depuis {int(duree.total_seconds() // 60)} min : {suite}"})
+                      "texte": (f"Départ déclaré (« je pars ») : {suite}" if declaration == "parti"
+                                else f"Maison vide depuis {int(duree.total_seconds() // 60)} min : {suite}")})
         if not mem.get("horsgel") and duree >= timedelta(hours=reg.get("longue_h", 12)):
             pa = self.opt["pac_absence"]
             if (etats.get(pa) or {}).get("state") == "off":
@@ -472,6 +521,9 @@ class Presence(Routine):
     def executee(self, decision, mem, maintenant):
         cle = decision.get("cle")
         self.noter_action(decision, mem, maintenant)
+        if cle == "declaration_fin":
+            mem["fin_auto"] = True
+            mem.pop("declare_vu_parti", None)
         if cle == "pr_baisse":
             mem.update(baisse=True, photo=decision.get("photo") or {}, cibles=decision.get("cibles") or {}, gestes={})
         elif cle == "pr_horsgel":
