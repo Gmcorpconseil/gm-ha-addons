@@ -206,10 +206,10 @@ class FicheRoutine(Routine):
             return not vide  # « occupée » : aussi quand on ne sait pas (aucun téléphone coché)
         if t == "location":
             return (etat("input_boolean.mode_location") == "on") == bool(b.get("active", True))
-        if t == "surplus":
+        if t == "surplus":   # jamais un jour rouge, même avec du soleil (Grégory, 04/12/2026)
             p = _nombre(etat(self.opt["puissance_reseau"]))
-            ok = p is not None and -p >= float(_valeur(b.get("minimum_w", 0), reg))
-            return _depuis(mem, f"_brique_{i}", ok, maintenant) >= timedelta(minutes=float(_valeur(b.get("depuis_min", 0), reg)))
+            ok = obs.get("tempo") != "Rouge" and p is not None and -p >= float(_valeur(b.get("minimum_w", 0), reg))
+            return ok and _depuis(mem, f"_brique_{i}", ok, maintenant) >= timedelta(minutes=float(_valeur(b.get("depuis_min", 0), reg)))
         if t == "prevision_solaire":
             v = _nombre(etat(f"sensor.prevision_solaire_maison_{'demain' if b.get('jour') == 'demain' else 'aujourdhui'}"))
             return v is not None and v >= float(_valeur(b.get("minimum_kwh", 0), reg))

@@ -90,6 +90,16 @@ def test_journee_genereuse_attend_le_gros_surplus_et_besoin_mesure_la_nuit():
     assert r.seuils(o, mem, AUTO)["genereux"]
 
 
+def test_jour_rouge_jamais_de_chauffe_au_soleil():
+    r = CE()
+    assert not actions(derouler(r, {}, AUTO, [(m, obs_ce(-3000, tempo="Rouge")) for m in range(6)]))
+    mem = {"solaire": True, "solaire_depuis": MIDI.isoformat()}
+    d = r.decider(obs_ce(-1000, True, 2200, tempo="Rouge"), mem, PROPOSER, MIDI + timedelta(minutes=1))
+    assert ("agir", "ce_arret") in types(d) and "jour rouge" in next(x for x in d if x.get("cle") == "ce_arret")["texte"]
+    soir = datetime(2026, 7, 1, 22, 0, 30, tzinfo=PARIS)    # la chauffe de nuit d'un jour rouge reste
+    assert ("agir", "ce_hc") in types(r.decider(obs_ce(300, hc=True, tempo="Rouge"), {}, AUTO, soir))
+
+
 def test_tarifs_tempo():
     from routines import tarifs_tempo
     t = tarifs_tempo("blanc 0,16 0,20")

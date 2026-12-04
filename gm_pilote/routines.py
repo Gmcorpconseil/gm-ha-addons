@@ -226,7 +226,9 @@ class ChauffeEau(Routine):
       3 min atteint P × (1 − (1 − marge) × HC / HP) — P puissance mesurée du ballon, HC prix des heures creuses de la
       couleur du jour, HP prix actuel, marge de sécurité réglable (25 %). Arrêt (seulement si c'est la routine qui l'a
       allumé, toujours automatique) quand la chauffe ne rapporte plus rien : import > P × HC / HP pendant 3 min (après
-      10 min de marche ; tout de suite en heures pleines rouges) ou ballon chaud.
+      10 min de marche) ou ballon chaud.
+    - Jour rouge : jamais de chauffe au soleil, même avec du surplus (Grégory, 04/12/2026) ; la chauffe de nuit en
+      heures creuses reste.
     - Journée généreuse (soleil restant prévu ≥ 2 × l'énergie que le ballon a prise la nuit précédente) : on attend le
       gros surplus (import ≤ 300 W) pour ne pas remplir le ballon trop tôt avec du courant acheté.
     - Heures creuses (option b de Grégory, 30/11/2026 : remplace le programme Tuya 22 h → 6 h, à supprimer dans l'appli
@@ -327,6 +329,7 @@ class ChauffeEau(Routine):
 
         bloque = obs["delestage_en_cours"] or obs["jour_rouge_actif"]
         rouge_hp = obs["tempo"] == "Rouge" and not obs["heures_creuses"]
+        rouge = obs["tempo"] == "Rouge"    # un jour rouge, même avec du soleil, on ne joue pas au surplus (Grégory, 04/12/2026)
         s = self.seuils(obs, mem, reg)
         mem["seuils"] = {k: s[k] for k in ("marche", "import_max", "genereux")}
 
@@ -342,7 +345,9 @@ class ChauffeEau(Routine):
             depuis_marche = maintenant - _date(mem, "solaire_depuis")
             trop = _depuis(mem, "_import_depuis", p_reseau > s["import_max"], maintenant) >= self.DUREE_CONFIRMATION
             chaud = mem.get("chaud_le") and _date(mem, "chaud_le") >= _date(mem, "solaire_depuis")
-            if chaud or (trop and (depuis_marche >= self.MARCHE_MINIMALE or rouge_hp)):
+            if rouge_hp:
+                d.append(arret("Chauffe-eau arrêté : jour rouge, pas de chauffe au soleil"))
+            elif chaud or (trop and depuis_marche >= self.MARCHE_MINIMALE):
                 d.append(arret("Chauffe-eau arrêté : " + ("eau chaude" if chaud else f"plus rentable (import {round(p_reseau)} W, limite {s['import_max']} W)")))
             return d
 
@@ -370,7 +375,7 @@ class ChauffeEau(Routine):
         seuil = s["marche"]
         chaud_recent = mem.get("chaud_le") and _date(mem, "chaud_le") > maintenant - self.CHAUD_RECENT
         arret_recent = mem.get("arret_le") and _date(mem, "arret_le") > maintenant - self.ARRET_MINIMAL
-        possible = (not allume and not bloque and not chaud_recent and not arret_recent and not self.en_retrait(mem, maintenant)
+        possible = (not allume and not bloque and not rouge and not chaud_recent and not arret_recent and not self.en_retrait(mem, maintenant)
                     and mem.get("demarrages", 0) < int(reg.get("demarrages_max", 4)))
         surplus = -p_reseau
         if possible and _depuis(mem, "_surplus_depuis", surplus >= seuil, maintenant) >= self.DUREE_CONFIRMATION:

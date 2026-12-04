@@ -318,3 +318,12 @@ def test_mesure_et_rappel_depense_du_jour():
     assert [x["type"] for x in d] == ["rappeler"] and "dépasse" in d[0]["texte"]
     assert not [x for x in r.decider(o, mem, {"mode": "Automatique"}, a(20)) if x["type"] == "rappeler"]   # une fois par jour
     assert resoudre({}, INV) == [] and resoudre(None, INV) == []                                              # jamais « tous »
+
+
+def test_brique_surplus_jamais_un_jour_rouge():
+    """Grégory (04/12/2026) : un jour rouge, même avec du soleil, on ne joue pas au surplus."""
+    r = FicheRoutine(PRECHAUFFAGE, DEFAUTS, INV)
+    b = {"brique": "surplus", "minimum_w": 500}
+    for tempo, attendu in (("Bleu", True), ("Rouge", False)):
+        o = {"etats": {DEFAUTS["puissance_reseau"]: {"state": "-2000"}}, "tempo": tempo}
+        assert r._brique(b, o, {}, {}, a(12), 0) is attendu
