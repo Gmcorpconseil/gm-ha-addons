@@ -1,5 +1,5 @@
 name: GM Pilote
-version: "0.13.0"
+version: "0.14.0"
 slug: gm_pilote
 description: >-
   Moteur de routines de GM Home (lot 5) : présence et absence, chauffe-eau au soleil… avec les modes Automatique /
@@ -25,6 +25,7 @@ options:
     - climate.maison_room_2_climatisation
     - climate.maison_room_3_climatisation
   pac_absence: switch.maison_hub_cozytouch_absence
+  tarifs_tempo: "Bleu 0.1356 0.1615; Blanc 0.1536 0.1921; Rouge 0.1654 0.7295"
   nettoyage_heure: "03:30"
   nettoyage:
     - globs: "climate.maison_room_*,sensor.maison_room_*,number.maison_room_*,switch.maison_room_*,binary_sensor.maison_room_*,datetime.maison_hub_*,sensor.maison_hub_*,number.maison_hub_*,switch.maison_hub_*"
@@ -41,6 +42,7 @@ schema:
   zones_pac:
     - str
   pac_absence: str
+  tarifs_tempo: str?
   nettoyage_heure: match(^([01]\d|2[0-3]):[0-5]\d$)
   nettoyage:
     - globs: str

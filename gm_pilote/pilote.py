@@ -22,7 +22,7 @@ import atelier
 from fiches import FICHES_PAR_DEFAUT, FicheRoutine, type_appareil, verifier_fiche
 from routines import compagnon_prog, DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.13.0"
+VERSION = "0.14.0"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
@@ -41,6 +41,7 @@ DEFAUTS = {
     "zones_pac": ["climate.maison_room_0_climatisation", "climate.maison_room_1_climatisation",
                   "climate.maison_room_2_climatisation", "climate.maison_room_3_climatisation"],
     "pac_absence": "switch.maison_hub_cozytouch_absence",
+    "tarifs_tempo": "Bleu 0.1356 0.1615; Blanc 0.1536 0.1921; Rouge 0.1654 0.7295",   # HC HP, €/kWh : à mettre à jour avec EDF
     "couleur_tempo_demain": "sensor.maison_rte_tempo_prochaine_couleur",
     "tempo_changement": "sensor.maison_rte_tempo_prochaine_couleur_changement",
     "sonde_exterieure": "sensor.chauffage_sonoff_1000a9271b_temperature",

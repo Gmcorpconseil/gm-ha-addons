@@ -35,7 +35,7 @@ def derouler(r, mem, reg, etapes):
     return d
 
 
-AUTO = {"mode": "Automatique", "import_accepte": 500, "demarrages_max": 4}
+AUTO = {"mode": "Automatique", "marge": 25, "demarrages_max": 4}
 PROPOSER = {**AUTO, "mode": "Me proposer"}
 CE = lambda: ChauffeEau(OPT)  # noqa: E731
 
@@ -51,8 +51,49 @@ def test_surplus_confirme_3_min_allume_en_automatique():
 
 def test_surplus_insuffisant_ou_interrompu():
     r = CE()
-    assert ("agir", "ce_solaire") not in types(derouler(r, {}, AUTO, [(m, obs_ce(-1800)) for m in range(6)]))
+    assert ("agir", "ce_solaire") not in types(derouler(r, {}, AUTO, [(m, obs_ce(-700)) for m in range(6)]))
     assert ("agir", "ce_solaire") not in types(derouler(r, {}, AUTO, [(0, obs_ce(-2000)), (2, obs_ce(100)), (4, obs_ce(-2000))]))
+
+
+def test_seuil_economique_selon_la_couleur():
+    """Décision de Grégory (04/12/2026) : seuil économique, pas de revente, marge 25 %."""
+    r = CE()
+    attendu = {"Bleu": (815, 1847), "Blanc": (881, 1759), "Rouge": (1826, 499)}
+    for couleur, (marche, import_max) in attendu.items():
+        s = r.seuils(obs_ce(tempo=couleur), {}, AUTO)
+        assert (s["marche"], s["import_max"], s["genereux"]) == (marche, import_max, False), couleur
+    o = obs_ce(tempo="Blanc")
+    o["etats"]["sensor.prix_electricite_tempo"] = {"state": "0.25"}       # HP lu en direct
+    assert r.seuils(o, {}, AUTO)["hp"] == 0.25
+    assert r.seuils(obs_ce(), {"puissance_ballon": 1800}, {**AUTO, "marge": 0})["marche"] == round(1800 * (1 - 0.1356 / 0.1615))
+    mem = {}
+    d = derouler(r, mem, AUTO, [(0, obs_ce(-900, tempo="Blanc")), (3, obs_ce(-900, tempo="Blanc"))])
+    assert "rentable dès 881 W" in next(x for x in d if x.get("cle") == "ce_solaire")["texte"]
+
+
+def test_journee_genereuse_attend_le_gros_surplus_et_besoin_mesure_la_nuit():
+    r, mem = CE(), {}
+    o = obs_ce(-1200)
+    o["etats"]["sensor.prevision_solaire_maison_restant_aujourdhui"] = {"state": "12"}
+    s = r.seuils(o, mem, AUTO)
+    assert s["genereux"] and s["marche"] == 1900 and s["import_max"] == 500
+    assert ("agir", "ce_solaire") not in types(derouler(r, mem, AUTO, [(m, o) for m in range(6)]))
+    o["etats"]["sensor.prevision_solaire_maison_restant_aujourdhui"] = {"state": "6"}   # 6 < 2 × 5 kWh : seuil rentable
+    assert ("agir", "ce_solaire") in types(derouler(r, {}, AUTO, [(0, o), (3, o)]))
+    # nuit : 2 h à 2 kW mesurées → besoin 4 kWh ; 6 kWh restants ne suffisent pas (< 8)
+    soir, mem = datetime(2026, 7, 1, 22, 0, tzinfo=PARIS), {"hc_nuit": "2026-07-01"}
+    for minute in range(0, 121):
+        r.decider(obs_ce(2000, True, 2000, hc=True), mem, AUTO, soir + timedelta(minutes=minute))
+    r.decider(obs_ce(0), mem, AUTO, soir + timedelta(hours=8))
+    assert mem["besoin_kwh"] == 4.0 and r.resume(mem)["besoin_nuit_kwh"] == 4.0
+    o["etats"]["sensor.prevision_solaire_maison_restant_aujourdhui"] = {"state": "8"}
+    assert r.seuils(o, mem, AUTO)["genereux"]
+
+
+def test_tarifs_tempo():
+    from routines import tarifs_tempo
+    t = tarifs_tempo("blanc 0,16 0,20")
+    assert t["Blanc"] == (0.16, 0.20) and t["Bleu"] == (0.1356, 0.1615) and tarifs_tempo(None)["Rouge"] == (0.1654, 0.7295)
 
 
 def test_me_proposer_puis_retrait():
@@ -74,8 +115,8 @@ def test_arret_import_apres_marche_minimale_et_arret_minimal():
     r, mem = CE(), {}
     d = derouler(r, mem, AUTO, [(0, obs_ce(-2500)), (3, obs_ce(-2500))])
     r.executee(next(x for x in d if x.get("cle") == "ce_solaire"), mem, MIDI + timedelta(minutes=3))
-    assert ("agir", "ce_arret") not in types(derouler(r, mem, AUTO, [(4, obs_ce(900, True, 2200)), (8, obs_ce(900, True, 2200))]))
-    d = derouler(r, mem, AUTO, [(13, obs_ce(900, True, 2200))])
+    assert ("agir", "ce_arret") not in types(derouler(r, mem, AUTO, [(4, obs_ce(1900, True, 2200)), (8, obs_ce(1900, True, 2200))]))
+    d = derouler(r, mem, AUTO, [(13, obs_ce(1900, True, 2200))])
     assert ("agir", "ce_arret") in types(d)
     r.executee(next(x for x in d if x.get("cle") == "ce_arret"), mem, MIDI + timedelta(minutes=13))
     assert ("agir", "ce_solaire") not in types(derouler(r, mem, AUTO, [(14, obs_ce(-3000)), (18, obs_ce(-3000))]))
@@ -87,7 +128,7 @@ def test_arret_automatique_en_me_proposer_ballon_chaud_et_jour_rouge():
     d = derouler(r, mem, PROPOSER, [(1, obs_ce(-2000, True, 0)), (4, obs_ce(-2000, True, 0))])
     assert ("agir", "ce_arret") in types(d) and "eau chaude" in next(x for x in d if x.get("cle") == "ce_arret")["texte"]
     mem = {"solaire": True, "solaire_depuis": MIDI.isoformat()}
-    assert ("agir", "ce_arret") in types(derouler(r, mem, AUTO, [(1, obs_ce(200, True, 2200, tempo="Rouge")), (4, obs_ce(200, True, 2200, tempo="Rouge"))]))
+    assert ("agir", "ce_arret") in types(derouler(r, mem, AUTO, [(1, obs_ce(600, True, 2200, tempo="Rouge")), (4, obs_ce(600, True, 2200, tempo="Rouge"))]))
 
 
 def test_relais_heures_creuses_et_chauffe_de_nuit():

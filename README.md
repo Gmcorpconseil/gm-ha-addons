@@ -56,7 +56,9 @@ communs (`pilote.py`). Aucune exposition réseau : l'extension parle seulement �
   supprimer ensuite dans l'appli du fabricant) : mis en marche au début des heures creuses une fois par nuit, toujours
   automatique, jamais pendant un délestage (attend sa fin), arrêté à la fin des heures creuses s'il a été allumé par la
   routine ; déjà en marche (programme encore là) : rien. Réglages : `input_select.strategie_chauffe_eau`,
-  `input_number.chauffe_eau_import_accepte`, `input_number.chauffe_eau_demarrages_max_par_jour`.
+  `input_number.chauffe_eau_marge_economique` (25 %, seuil économique depuis 0.14.0 : marche si le surplus atteint
+  P × (1 − (1 − marge) × HC / HP), arrêt si import > P × HC / HP ; tarifs dans l'option `tarifs_tempo`),
+  `input_number.chauffe_eau_demarrages_max_par_jour`.
 - **Décisions de Grégory** : GM Home écrit `accepter:<id>`, `refuser:<id>` ou `annuler:<id>` dans
   `input_text.gm_pilote_decision` ; l'agent l'applique et le vide. Refus ou annulation : la routine se retire 1 h.
 - **État publié** : `sensor.gm_pilote` (`routines`, `propositions`, `journal` des 30 dernières lignes, `pilotes`, `chocs`).

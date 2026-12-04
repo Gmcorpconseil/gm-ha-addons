@@ -203,13 +203,32 @@ class Routine:
         return {}
 
 
+TARIFS_TEMPO = "Bleu 0.1356 0.1615; Blanc 0.1536 0.1921; Rouge 0.1654 0.7295"   # €/kWh TTC : HC HP (relevés le 04/12/2026)
+
+
+def tarifs_tempo(texte):
+    """« Bleu 0.1356 0.1615; Blanc … » → {"Bleu": (hc, hp), …} ; la table par défaut complète ce qui manque."""
+    table = {}
+    for texte_ in (TARIFS_TEMPO, texte or ""):
+        for bloc in texte_.split(";"):
+            m = bloc.replace(",", ".").split()
+            if len(m) == 3 and _nombre(m[1]) and _nombre(m[2]):
+                table[m[0].capitalize()] = (float(m[1]), float(m[2]))
+    return table
+
+
 # ---------------------------------------------------------------------------------------------------------------
 class ChauffeEau(Routine):
     """Brique « surplus solaire » appliquée au chauffe-eau (2,2 kW), et chauffe des heures creuses.
 
-    - Marche en heures pleines si la maison renvoie au réseau assez de courant pour que la chauffe n'importe pas plus
-      que « import accepté », pendant 3 min. Arrêt (seulement si c'est la routine qui l'a allumé, toujours automatique)
-      quand l'import dépasse ce seuil 3 min (après 10 min de marche ; tout de suite un jour rouge) ou ballon chaud.
+    - Seuil économique (décision de Grégory, 04/12/2026, pas de revente du surplus) : chauffer le jour évite d'acheter
+      la même énergie la nuit suivante au prix des heures creuses. Marche en heures pleines si le surplus (export) tenu
+      3 min atteint P × (1 − (1 − marge) × HC / HP) — P puissance mesurée du ballon, HC prix des heures creuses de la
+      couleur du jour, HP prix actuel, marge de sécurité réglable (25 %). Arrêt (seulement si c'est la routine qui l'a
+      allumé, toujours automatique) quand la chauffe ne rapporte plus rien : import > P × HC / HP pendant 3 min (après
+      10 min de marche ; tout de suite en heures pleines rouges) ou ballon chaud.
+    - Journée généreuse (soleil restant prévu ≥ 2 × l'énergie que le ballon a prise la nuit précédente) : on attend le
+      gros surplus (import ≤ 300 W) pour ne pas remplir le ballon trop tôt avec du courant acheté.
     - Heures creuses (option b de Grégory, 30/11/2026 : remplace le programme Tuya 22 h → 6 h, à supprimer dans l'appli
       du fabricant) : mis en marche au début des heures creuses, une fois par nuit, toujours automatique (« jamais sans
       eau chaude ») ; jamais pendant un délestage (attend sa fin) ; arrêté à la fin des heures creuses s'il a été allumé
@@ -221,7 +240,7 @@ class ChauffeEau(Routine):
     id, nom, niveau = "chauffe_eau", "Chauffe-eau au soleil", "optimisation"
     mode_entite = "input_select.strategie_chauffe_eau"
     reglages = {
-        "import_accepte": ("input_number.chauffe_eau_import_accepte", 500.0),
+        "marge": ("input_number.chauffe_eau_marge_economique", 25.0),
         "demarrages_max": ("input_number.chauffe_eau_demarrages_max_par_jour", 4.0),
     }
     DUREE_CONFIRMATION = timedelta(minutes=3)
@@ -229,7 +248,33 @@ class ChauffeEau(Routine):
     ARRET_MINIMAL = timedelta(minutes=10)
     CHAUD_RECENT = timedelta(hours=3)
     SEUIL_CHAUD_W = 50
-    MARGE_W = 200
+    IMPORT_GENEREUX_W = 300        # journée généreuse : on attend le gros surplus
+    BESOIN_DEFAUT_KWH = 5.0        # énergie prise par le ballon la nuit, tant qu'elle n'a pas été mesurée
+    PREVISION_RESTANTE = "sensor.prevision_solaire_maison_restant_aujourdhui"
+    PRIX_ACTUEL = "sensor.prix_electricite_tempo"
+
+    def prix(self, obs):
+        """(HC de la nuit qui suit, HP actuel) en €/kWh, selon la couleur du jour. HP lu en direct s'il est publié."""
+        table = tarifs_tempo(self.opt.get("tarifs_tempo"))
+        hc, hp = table.get(obs.get("tempo")) or table["Bleu"]
+        if not obs["heures_creuses"]:
+            hp = _nombre(((obs["etats"].get(self.PRIX_ACTUEL) or {}).get("state"))) or hp
+        return hc, hp
+
+    def seuils(self, obs, mem, reg):
+        """Seuils du moment : surplus pour démarrer, import maximal avant arrêt, et le pourquoi."""
+        p = float(mem.get("puissance_ballon", 2200))
+        hc, hp = self.prix(obs)
+        ratio = min(1.0, hc / hp) if hp else 1.0
+        marge = min(max(float(reg.get("marge", 25)), 0.0), 90.0) / 100
+        marche, import_max = p * (1 - (1 - marge) * ratio), p * ratio
+        restant = _nombre((obs["etats"].get(self.PREVISION_RESTANTE) or {}).get("state"))
+        besoin = float(mem.get("besoin_kwh") or self.BESOIN_DEFAUT_KWH)
+        genereux = restant is not None and restant >= 2 * besoin
+        if genereux:
+            marche, import_max = max(marche, p - self.IMPORT_GENEREUX_W), min(import_max, self.IMPORT_GENEREUX_W + 200)
+        return {"marche": round(marche), "import_max": round(import_max), "genereux": genereux, "hc": hc, "hp": hp,
+                "restant_kwh": restant, "besoin_kwh": round(besoin, 1)}
 
     def appareils(self):
         return [self.opt["chauffe_eau_interrupteur"]]
@@ -268,9 +313,22 @@ class ChauffeEau(Routine):
                 d.append({"type": "noter", "routine": self.id, "texte": "Ballon d'eau chaude à température"})
             mem["chaud_le"] = maintenant.isoformat()
 
+        # Énergie prise par le ballon pendant les heures creuses (besoin de la nuit, sert à juger la journée généreuse)
+        precedent = _date(mem, "_mesure_le")
+        mem["_mesure_le"] = maintenant.isoformat()
+        if obs["heures_creuses"]:
+            if precedent and allume and p_ballon:
+                pas = min((maintenant - precedent).total_seconds(), 120)
+                mem["_hc_kwh"] = mem.get("_hc_kwh", 0) + p_ballon * pas / 3_600_000
+        elif "_hc_kwh" in mem:
+            kwh = mem.pop("_hc_kwh")
+            if kwh >= 0.3:
+                mem["besoin_kwh"] = round(kwh, 2)
+
         bloque = obs["delestage_en_cours"] or obs["jour_rouge_actif"]
         rouge_hp = obs["tempo"] == "Rouge" and not obs["heures_creuses"]
-        import_accepte = 100.0 if rouge_hp else float(reg.get("import_accepte", 500))
+        s = self.seuils(obs, mem, reg)
+        mem["seuils"] = {k: s[k] for k in ("marche", "import_max", "genereux")}
 
         # 1. Chauffe solaire lancée par la routine : surveiller et arrêter
         if mem.get("solaire"):
@@ -282,10 +340,10 @@ class ChauffeEau(Routine):
                     d.append({"type": "liberer", "routine": self.id, "liberer": [ent]})
                 return d
             depuis_marche = maintenant - _date(mem, "solaire_depuis")
-            trop = _depuis(mem, "_import_depuis", p_reseau > import_accepte, maintenant) >= self.DUREE_CONFIRMATION
+            trop = _depuis(mem, "_import_depuis", p_reseau > s["import_max"], maintenant) >= self.DUREE_CONFIRMATION
             chaud = mem.get("chaud_le") and _date(mem, "chaud_le") >= _date(mem, "solaire_depuis")
             if chaud or (trop and (depuis_marche >= self.MARCHE_MINIMALE or rouge_hp)):
-                d.append(arret("Chauffe-eau arrêté : " + ("eau chaude" if chaud else f"plus assez de soleil (import {round(p_reseau)} W)")))
+                d.append(arret("Chauffe-eau arrêté : " + ("eau chaude" if chaud else f"plus rentable (import {round(p_reseau)} W, limite {s['import_max']} W)")))
             return d
 
         if mode == "Désactivé":
@@ -309,14 +367,16 @@ class ChauffeEau(Routine):
             return d
 
         # 3. Surplus solaire en heures pleines
-        seuil = mem.get("puissance_ballon", 2200) - import_accepte + self.MARGE_W
+        seuil = s["marche"]
         chaud_recent = mem.get("chaud_le") and _date(mem, "chaud_le") > maintenant - self.CHAUD_RECENT
         arret_recent = mem.get("arret_le") and _date(mem, "arret_le") > maintenant - self.ARRET_MINIMAL
         possible = (not allume and not bloque and not chaud_recent and not arret_recent and not self.en_retrait(mem, maintenant)
                     and mem.get("demarrages", 0) < int(reg.get("demarrages_max", 4)))
         surplus = -p_reseau
         if possible and _depuis(mem, "_surplus_depuis", surplus >= seuil, maintenant) >= self.DUREE_CONFIRMATION:
-            d.append(marche(f"Surplus solaire de {round(surplus)} W : chauffe-eau en marche", "ce_solaire"))
+            pourquoi = "journée généreuse, on attend le gros surplus" if s["genereux"] else f"marge {round(float(reg.get('marge', 25)))} %"
+            d.append(marche(f"Surplus solaire de {round(surplus)} W (rentable dès {seuil} W, jour {obs.get('tempo') or '?'}, "
+                            f"{pourquoi}) : chauffe-eau en marche", "ce_solaire"))
         elif not possible or surplus < seuil:
             if not possible:
                 mem.pop("_surplus_depuis", None)
@@ -339,7 +399,8 @@ class ChauffeEau(Routine):
         mem["solaire"] = False
 
     def resume(self, mem):
-        return {"en_cours": bool(mem.get("solaire")), "demarrages_du_jour": mem.get("demarrages", 0), "eau_chaude_le": mem.get("chaud_le")}
+        return {"en_cours": bool(mem.get("solaire")), "demarrages_du_jour": mem.get("demarrages", 0), "eau_chaude_le": mem.get("chaud_le"),
+                "seuils": mem.get("seuils"), "besoin_nuit_kwh": mem.get("besoin_kwh")}
 
 
 # ---------------------------------------------------------------------------------------------------------------
