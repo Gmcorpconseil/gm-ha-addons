@@ -22,7 +22,7 @@ import atelier
 from fiches import FICHES_PAR_DEFAUT, FicheRoutine, type_appareil, verifier_fiche
 from routines import compagnon_prog, DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.14.0"
+VERSION = "0.14.1"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
@@ -93,7 +93,10 @@ class HomeAssistant:
 
     async def appeler(self, service: str, donnees: dict):
         domaine, nom = service.split(".", 1)
-        async with self.session.post(f"{self.url}/services/{domaine}/{nom}", headers=self.entetes, json=donnees) as r:
+        import aiohttp  # import tardif : les tests passent un faux Home Assistant
+        # Certains appareils (radiateur Apolline, Tuya) mettent ~25 s à répondre : 90 s pour une commande
+        async with self.session.post(f"{self.url}/services/{domaine}/{nom}", headers=self.entetes, json=donnees,
+                                     timeout=aiohttp.ClientTimeout(total=90)) as r:
             r.raise_for_status()
 
     async def carnet(self, debut: datetime, fin: datetime) -> list:
@@ -311,10 +314,19 @@ class Pilote:
         if autre:
             await self.noter(maintenant, routine.id, f"Écarté : « {autre.nom} » pilote déjà cet appareil et passe avant")
             return None
-        for e in etapes:
+        echecs = []
+        for e in etapes:   # un appareil qui ne répond pas ne bloque pas les autres (jour rouge du 07/12/2026)
             donnees = e.get("donnees") or {}
-            await self.ha.appeler(e["service"], {"entity_id": e["entite"], **donnees})
+            try:
+                await self.ha.appeler(e["service"], {"entity_id": e["entite"], **donnees})
+            except Exception as err:  # noqa: BLE001
+                log.warning("%s %s : %r", e["service"], e["entite"], err)
+                echecs.append(e["entite"])
+                continue
             self._apres_service(e["service"], e["entite"], donnees)
+        if echecs:
+            noms = ", ".join(dict.fromkeys((self.inventaire.get(x) or {}).get("nom") or x for x in echecs))
+            await self.noter(maintenant, routine.id, f"⚠️ {routine.nom} : sans réponse de {noms} (le reste est fait)")
         self._pilotes(routine, d)
         routine.executee(d, self._mem(routine), maintenant)
         await self.refleter_indicateur(routine, d)

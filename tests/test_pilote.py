@@ -425,3 +425,23 @@ async def test_publication_seulement_si_changement_et_nettoyage_de_nuit(tmp_path
     purges = [a[1] for a in ha.appels if a[0] == "recorder.purge_entities"]
     assert len(purges) == 2 and purges[0]["keep_days"] == 3 and "climate.maison_room_*" in purges[0]["entity_globs"]
     assert purges[1] == {"entity_globs": ["sensor.gm_pilote"], "keep_days": 2}
+
+
+async def test_un_appareil_sans_reponse_ne_bloque_pas_les_autres(tmp_path):
+    """Jour rouge du 07/12/2026 : le radiateur Apolline (≈ 25 s) bloquait toute la remise en état de 22 h."""
+    class HA:
+        def __init__(self):
+            self.appels = []
+
+        async def appeler(self, service, donnees):
+            if donnees["entity_id"] == "climate.lent":
+                raise TimeoutError
+            self.appels.append((service, donnees["entity_id"]))
+    ha = HA()
+    p = Pilote(ha, OPT, tmp_path)
+    p.etats, p.controler = {}, lambda *a: None
+    r = await p.executer(MIDI, {"routine": "chauffe_eau", "texte": "fin", "cle": "ce_arret", "etapes": [
+        {"service": "switch.turn_off", "entite": "switch.ce"}, {"service": "climate.set_temperature", "entite": "climate.lent", "donnees": {"temperature": 13}},
+        {"service": "switch.turn_on", "entite": "switch.autre"}]})
+    assert r and ha.appels == [("switch.turn_off", "switch.ce"), ("switch.turn_on", "switch.autre")]
+    assert "sans réponse de climate.lent (le reste est fait)" in p.fichier_journal.read_text()
