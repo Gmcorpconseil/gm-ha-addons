@@ -227,11 +227,19 @@ def test_jour_rouge_coupe_a_6_h_garde_fou_puis_remet_a_22_h():
                         ("switch.turn_off", "switch.radiateur_ninon"), ("switch.turn_off", "switch.chauffage_sonoff_1000a9271b")}
     assert "switch.chauffe_eau_interrupteur_1" not in str(x)          # le chauffe-eau n'est plus touché (cause du souci de 22 h)
     r.executee(x, mem, a(6, 0, 3))
-    # garde-fou : la chambre descend à 14,5 °C → remise en chauffe à 16 °C
-    d = r.decider(obs_rouge(pac="off", apolline="off", ninon="off", piscine="off", temperatures={"Chambre": 14.5, "Chambre Apolline": 17}), mem, reg, a(9, 0, 3))
-    g = next(x for x in d if x.get("cle") == "garde_fou")
-    assert g["etapes"] == [{"service": "climate.set_hvac_mode", "entite": "climate.maison_room_0_climatisation", "donnees": {"hvac_mode": "heat"}},
-                           {"service": "climate.set_temperature", "entite": "climate.maison_room_0_climatisation", "donnees": {"temperature": 16}}]
+    # garde-fou : la chambre descend à 14,5 °C → en heures pleines rouges, RIEN n'est rallumé (Grégory, 08/12/2026) :
+    # seulement un rappel (alerte Hector), une fois par pièce et par jour
+    froid = lambda: obs_rouge(pac="off", apolline="off", ninon="off", piscine="off", temperatures={"Chambre": 14.5, "Chambre Apolline": 17})  # noqa: E731
+    d = r.decider(froid(), mem, reg, a(9, 0, 3))
+    assert not [x for x in d if x["type"] in ("agir", "proposer")]
+    assert [x["texte"] for x in d if x["type"] == "rappeler"] == ["Chambre à 14,5 °C, sous le minimum de 15 °C : rien rallumé (heures pleines rouges)"]
+    assert not [x for x in r.decider(froid(), mem, reg, a(9, 30, 3)) if x["type"] in ("agir", "rappeler")]
+    # une zone remise en chauffe par l'ancien garde-fou (avant 0.14.2) repart vers l'arrêt, après la dérogation d'un geste
+    mem["cibles"]["climate.maison_room_0_climatisation"] = {"hvac": "heat", "temp": 16}
+    o = froid(); o["etats"]["climate.maison_room_0_climatisation"]["state"] = "heat"
+    d = r.decider(o, mem, reg, a(9, 40, 3))
+    assert mem["cibles"]["climate.maison_room_0_climatisation"]["hvac"] == "off"
+    assert not [x for x in d if x["type"] == "agir" and any(e.get("donnees", {}).get("hvac_mode") == "heat" for e in x["etapes"])]
     # 22 h (heures creuses) : tout est remis comme le matin, chaque appareil à son état d'avant
     d = r.decider(obs_rouge(hc=True, pac="off", apolline="off", ninon="off", piscine="off"), mem, reg, a(22, 0, 3))
     f = next(x for x in d if x.get("cle") == "fin")

@@ -82,7 +82,7 @@ def test_prechauffage_en_manuel_puis_programmation():
     assert f["etapes"][-1] == {"service": "switch.turn_on", "entite": P}
 
 
-def test_jour_rouge_recoupe_apres_la_derogation_mais_pas_le_garde_fou():
+def test_jour_rouge_recoupe_apres_la_derogation_et_garde_fou_sans_rallumage():
     r, mem, reg = FicheRoutine({**JOUR_ROUGE, "mode": "Automatique"}, OPT, INV), {}, {"mode": "Automatique"}
     o = obs(); o["tempo"] = "Rouge"
     x = next(x for x in r.decider(o, mem, reg, t(6, 0, 3)) if x.get("cle") == "debut")
@@ -91,16 +91,14 @@ def test_jour_rouge_recoupe_apres_la_derogation_mais_pas_le_garde_fou():
     assert not [x for x in r.decider(o, mem, reg, t(9, 0, 3)) if x.get("cle") == "maintien"]
     m = next(x for x in r.decider(o, mem, reg, t(11, 5, 3)) if x.get("cle") == "maintien")
     assert m["etapes"] == [{"service": "climate.set_hvac_mode", "entite": Z, "donnees": {"hvac_mode": "off"}}]
-    # garde-fou : pièce à 14 °C → chauffe à 16 °C, qui devient la consigne à maintenir (pas recoupée)
+    # garde-fou en heures pleines rouges : rien n'est rallumé, seulement signalé (Grégory, 08/12/2026)
     mem2, o = {}, obs()
     o["tempo"] = "Rouge"
     x = next(x for x in r.decider(o, mem2, reg, t(6, 0, 3)) if x.get("cle") == "debut")
     r.executee(x, mem2, t(6, 0, 3))
     o = obs(hvac="off", prog="off"); o.update(tempo="Rouge", temperatures={"Chambre": 14.0})
-    g = next(x for x in r.decider(o, mem2, reg, t(8, 0, 3)) if x.get("cle") == "garde_fou")
-    r.executee(g, mem2, t(8, 0, 3))
-    o = obs(hvac="heat", temp=16.0, prog="off"); o.update(tempo="Rouge", temperatures={"Chambre": 15.0})
-    assert not [x for x in r.decider(o, mem2, reg, t(11, 0, 3)) if x.get("cle") == "maintien"]
+    d = r.decider(o, mem2, reg, t(8, 0, 3))
+    assert not [x for x in d if x["type"] in ("agir", "proposer")] and [x for x in d if x["type"] == "rappeler"]
 
 
 async def test_duree_de_derogation_recopiee_et_interrupteur_prog_permis(tmp_path):

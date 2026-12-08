@@ -294,22 +294,39 @@ class FicheRoutine(Routine):
         self._cibles = {k: v for k, v in cibles.items() if k in touches}
         return etapes, {k: v for k, v in photo.items() if k in touches}, rappels
 
-    def _garde_fou(self, obs, mem, reg):
-        """Pendant la situation : une pièce plus froide que la température minimale est remise en chauffe (minimum + 1 °C)."""
+    def _garde_fou(self, obs, mem, reg, maintenant=None):
+        """Pendant la situation : une pièce plus froide que la température minimale est remise en chauffe (minimum + 1 °C).
+        Jamais en heures pleines rouges (Grégory, 08/12/2026 : priorité à l'extinction des chauffages) : la pièce froide
+        est seulement signalée (rappel → alerte Hector), une fois par pièce et par jour, et une zone remise en chauffe
+        auparavant par ce garde-fou repart vers l'arrêt."""
         mini = _nombre(_valeur((self.fiche.get("garde_fous") or {}).get("temperature_minimale"), reg))
         if mini is None:
             return []
-        e, etapes, pieces = obs["etats"], [], []
+        rouge_hp = obs.get("tempo") == "Rouge" and not obs.get("heures_creuses")
+        e, etapes, pieces, froides = obs["etats"], [], [], []
         for ent in mem.get("photo") or {}:
             piece = (self.inventaire.get(ent) or {}).get("piece")
             t = (obs.get("temperatures") or {}).get(piece)
-            if ent.startswith("climate.") and (e.get(ent) or {}).get("state") == "off" and t is not None and t < mini:
-                etapes += [{"service": "climate.set_hvac_mode", "entite": ent, "donnees": {"hvac_mode": "heat"}},
-                           {"service": "climate.set_temperature", "entite": ent, "donnees": {"temperature": mini + 1}}]
-                pieces.append(f"{piece} {nombre_fr(t)} °C")
+            if ent.startswith("climate.") and t is not None and t < mini:
+                froides.append((piece, t))
+                if (e.get(ent) or {}).get("state") == "off" and not rouge_hp:
+                    etapes += [{"service": "climate.set_hvac_mode", "entite": ent, "donnees": {"hvac_mode": "heat"}},
+                               {"service": "climate.set_temperature", "entite": ent, "donnees": {"temperature": mini + 1}}]
+                    pieces.append(f"{piece} {nombre_fr(t)} °C")
+        if rouge_hp:
+            for c in (mem.get("cibles") or {}).values():
+                if c.get("garde_fou") or (c.get("hvac") == "heat" and c.get("temp") == mini + 1):   # 2e cas : cibles d'avant 0.14.2
+                    c.update(hvac="off", temp=None, garde_fou=False)
+            jour, signale, d = (maintenant.date().isoformat() if maintenant else ""), mem.setdefault("froid_signale", {}), []
+            for piece, t in froides:
+                if signale.get(piece) != jour:
+                    signale[piece] = jour
+                    d.append({"type": "rappeler", "routine": self.id,
+                              "texte": f"{piece} à {nombre_fr(t)} °C, sous le minimum de {nombre_fr(mini)} °C : rien rallumé (heures pleines rouges)"})
+            return d
         if not etapes:
             return []
-        cibles = {x["entite"]: {"hvac": "heat", "temp": mini + 1} for x in etapes}
+        cibles = {x["entite"]: {"hvac": "heat", "temp": mini + 1, "garde_fou": True} for x in etapes}
         return [self._decision("Automatique", "garde_fou", f"{self.nom} : garde-fou, remis en chauffe à {nombre_fr(mini + 1)} °C ({', '.join(pieces)})",
                                etapes, None, auto=True, cibles=cibles)]
 
@@ -358,10 +375,10 @@ class FicheRoutine(Routine):
             duree_max = _nombre(_valeur(gf.get("duree_maximale_h"), reg))
             depasse = duree_max and maintenant - _date(mem, "debut") > timedelta(hours=duree_max)
             if dans and mode != "Désactivé" and not depasse:
-                gf_d = self._garde_fou(obs, mem, reg)
-                if gf_d:
+                gf_d = self._garde_fou(obs, mem, reg, maintenant)
+                if any(x["type"] != "rappeler" for x in gf_d):
                     return d + gf_d
-                return d + maintenir(self, obs["etats"], mem, maintenant, obs.get("duree_derogation_h", 2)) + self._recouper(obs, mem, reg, maintenant)
+                return d + gf_d + maintenir(self, obs["etats"], mem, maintenant, obs.get("duree_derogation_h", 2)) + self._recouper(obs, mem, reg, maintenant)
             if self.fiche.get("a_la_fin", "remettre_comme_avant") == "rien":
                 return [{"type": "liberer", "routine": self.id, "cle": "fin", "liberer": list(mem.get("photo") or {})}]
             if bloque:
