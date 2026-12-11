@@ -407,11 +407,11 @@ class Pilote:
             if ligne and ligne.get("annule"):   # identifiant de la ligne « Annulé » : on refait l'action d'origine
                 ident = ligne["annule"]
                 ligne = next((x for x in lignes if x["id"] == ident), None)
-            annulee = ligne and any(x.get("annule") == ident for x in lignes)
+            annul = next((x for x in lignes if ligne and x.get("annule") == ident), None)
             deja = ligne and any(x.get("refait") == ident for x in lignes)
             routine = self._routine((ligne or {}).get("routine") or "")
-            if not ligne or not annulee or deja or not routine or not ligne.get("etapes") \
-                    or maintenant - datetime.fromisoformat(ligne["le"]) > RATTRAPAGE:
+            if not ligne or not annul or deja or not routine or not ligne.get("etapes") \
+                    or maintenant - datetime.fromisoformat(annul["le"]) > RATTRAPAGE:   # 24 h après l'annulation
                 log.info("refaire ignoré : %s", ident)
                 return
             texte = ligne["texte"].removeprefix("Fait quand même : ").removeprefix("Refait : ")
