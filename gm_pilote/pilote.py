@@ -22,7 +22,7 @@ import atelier
 from fiches import FICHES_PAR_DEFAUT, FicheRoutine, type_appareil, verifier_fiche
 from routines import compagnon_prog, DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.14.2"
+VERSION = "0.15.0"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
@@ -31,6 +31,9 @@ SERVICES_AUTORISES = {"switch.turn_on", "switch.turn_off", "light.turn_on", "lig
                       "climate.set_hvac_mode", "climate.set_preset_mode", "cover.open_cover", "cover.close_cover", "cover.set_cover_position", "input_boolean.turn_off"}
 INTERDITS = ("lock.", "alarm_control_panel.", "climate.thermostat_")  # serrure, alarme, thermostats Moes de secours
 JOURNAL_PUBLIE = 30
+# Revenir sur une décision depuis Telegram (Grégory, 11/12/2026) : proposition expirée ou refusée « faite quand même »,
+# action annulée « refaite » — pendant 24 h, ensuite la situation a changé
+RATTRAPAGE = timedelta(hours=24)
 DEFAUTS = {
     "intervalle_secondes": 30,
     "chauffe_eau_interrupteur": "switch.chauffe_eau_interrupteur_1",
@@ -167,7 +170,7 @@ class Pilote:
             self.mem = {}
         if "strategies" in self.mem and "routines" not in self.mem:  # mémoire de la 0.1.0
             self.mem["routines"] = self.mem.pop("strategies")
-        for cle, defaut in (("routines", {}), ("propositions", []), ("compteur", 0), ("pilotes", {})):
+        for cle, defaut in (("routines", {}), ("propositions", []), ("passees", []), ("compteur", 0), ("pilotes", {})):
             self.mem.setdefault(cle, defaut)
         self.routines = creer_routines(self.opt) + self.charger_fiches()
         self.etats, self.dernier_tour, self.erreur, self.maintenant = {}, None, None, None
@@ -255,6 +258,7 @@ class Pilote:
     async def noter(self, maintenant, routine, texte, **plus):
         ligne = {"id": self._nouvel_id(maintenant), "le": maintenant.isoformat(timespec="seconds"),
                  "app": "home", "origine": "automatique", "routine": routine, "texte": texte, **plus}
+        ligne.setdefault("fil", ligne["id"])   # fil = l'histoire d'une décision (proposition → action → annulée → refaite)
         self.dossier.mkdir(parents=True, exist_ok=True)
         with self.fichier_journal.open("a") as f:
             f.write(json.dumps(ligne, ensure_ascii=False) + "\n")
@@ -303,7 +307,7 @@ class Pilote:
         elif service.startswith("cover."):
             s["state"] = "closed" if service == "cover.close_cover" else "open"
 
-    async def executer(self, maintenant, d, origine="automatique", proposition=None):
+    async def executer(self, maintenant, d, origine="automatique", proposition=None, **plus):
         routine = self._routine(d["routine"])
         etapes = d.get("etapes") or []
         refus = self.controler(routine, etapes) or self.controler(routine, d.get("inverse") or [])
@@ -331,7 +335,8 @@ class Pilote:
         routine.executee(d, self._mem(routine), maintenant)
         await self.refleter_indicateur(routine, d)
         return await self.noter(maintenant, routine.id, d["texte"], origine=origine, etapes=etapes,
-                                inverse=d.get("inverse"), cle=d.get("cle"), proposition=proposition)
+                                inverse=d.get("inverse"), cle=d.get("cle"), proposition=proposition,
+                                **({"fil": proposition} if proposition else {}), **plus)
 
     async def refleter_indicateur(self, routine, d):
         """Une fiche peut tenir un indicateur à jour (ex. « jour rouge actif ») : allumé au début, éteint à la fin."""
@@ -358,14 +363,22 @@ class Pilote:
         self.etats.setdefault(ENTITE_DECISION, {})["state"] = ""
         props = self.mem["propositions"]
         prop = next((p for p in props if p["id"] == ident), None)
-        if verbe in ("accepter", "refuser") and prop:
+        passee = None if prop else next((p for p in self._passees(maintenant) if p["id"] == ident), None)
+        if verbe == "accepter" and passee:   # expirée ou refusée : faite quand même (toujours revérifiée par executer)
+            self.mem["passees"].remove(passee)
+            for p in [p for p in props if p["routine"] == passee["routine"] and p.get("cle") == passee.get("cle")]:
+                props.remove(p)
+                await self._notifier_retrait(p)
+            await self.executer(maintenant, {**passee, "texte": f"Fait quand même : {passee['texte']}"}, origine="utilisateur", proposition=passee["id"])
+        elif verbe in ("accepter", "refuser") and prop:
             props.remove(prop)
             routine = self._routine(prop["routine"])
             if verbe == "accepter":
                 await self.executer(maintenant, prop, origine="utilisateur", proposition=prop["id"])
             else:
                 routine.refusee(prop["cle"], self._mem(routine), maintenant)
-                await self.noter(maintenant, routine.id, f"Proposition refusée : {prop['texte']}", origine="utilisateur")
+                self._garder_passee(prop, "refusee", maintenant)
+                await self.noter(maintenant, routine.id, f"Proposition refusée : {prop['texte']}", origine="utilisateur", fil=prop["id"])
             await self._notifier_retrait(prop)
         elif verbe in ("mode", "regler"):
             await self.regler_fiche(maintenant, verbe, ident)
@@ -386,7 +399,25 @@ class Pilote:
                 self._apres_service(e["service"], e["entite"], donnees)
             self._pilotes(routine, {"liberer": [e["entite"] for e in inverse]})
             routine.annulee(ligne, self._mem(routine), maintenant)
-            await self.noter(maintenant, routine.id, f"Annulé : {ligne['texte']}", origine="utilisateur", etapes=inverse, annule=ligne["id"])
+            await self.noter(maintenant, routine.id, f"Annulé : {ligne['texte']}", origine="utilisateur", etapes=inverse, annule=ligne["id"],
+                             fil=ligne.get("fil") or ligne["id"])
+        elif verbe == "refaire":   # action annulée, refaite à l'identique (garde-fous et priorités revérifiés par executer)
+            lignes = self.journal(limite=500)
+            ligne = next((x for x in lignes if x["id"] == ident), None)
+            if ligne and ligne.get("annule"):   # identifiant de la ligne « Annulé » : on refait l'action d'origine
+                ident = ligne["annule"]
+                ligne = next((x for x in lignes if x["id"] == ident), None)
+            annulee = ligne and any(x.get("annule") == ident for x in lignes)
+            deja = ligne and any(x.get("refait") == ident for x in lignes)
+            routine = self._routine((ligne or {}).get("routine") or "")
+            if not ligne or not annulee or deja or not routine or not ligne.get("etapes") \
+                    or maintenant - datetime.fromisoformat(ligne["le"]) > RATTRAPAGE:
+                log.info("refaire ignoré : %s", ident)
+                return
+            texte = ligne["texte"].removeprefix("Fait quand même : ").removeprefix("Refait : ")
+            await self.executer(maintenant, {"routine": routine.id, "etapes": ligne["etapes"], "inverse": ligne.get("inverse"),
+                                             "cle": ligne.get("cle"), "texte": f"Refait : {texte}"},
+                                origine="utilisateur", refait=ident, fil=ligne.get("fil") or ligne["id"])
         else:
             log.info("décision ignorée (inconnue ou périmée) : %s", brut)
 
@@ -416,6 +447,15 @@ class Pilote:
         self.enregistrer_fiche(f)
         routine.fiche = f
         await self.noter(maintenant, routine.id, f"{routine.nom} — {texte}", origine="utilisateur")
+
+    def _garder_passee(self, prop, etat, maintenant):
+        """Proposition expirée ou refusée : gardée 24 h pour pouvoir la faire quand même (Telegram, Hector, GM Home)."""
+        self.mem["passees"] = [p for p in self._passees(maintenant) if p["id"] != prop["id"]] + [
+            {**prop, "etat": etat, "fin": maintenant.isoformat(timespec="seconds")}]
+
+    def _passees(self, maintenant):
+        self.mem["passees"] = [p for p in self.mem.get("passees", []) if maintenant - datetime.fromisoformat(p["fin"]) <= RATTRAPAGE]
+        return self.mem["passees"]
 
     async def _notifier_retrait(self, prop):
         try:
@@ -579,6 +619,7 @@ class Pilote:
         props = self.mem["propositions"]
         for p in [p for p in props if datetime.fromisoformat(p["expire"]) <= maintenant]:
             props.remove(p)
+            self._garder_passee(p, "expiree", maintenant)
             await self._notifier_retrait(p)
         for routine in sorted(self.routines, key=lambda r: r.priorite):
             mem = self._mem(routine)
@@ -601,7 +642,7 @@ class Pilote:
                     p = {**d, "id": self._nouvel_id(maintenant), "cree": maintenant.isoformat(timespec="seconds"),
                          "expire": d.get("expire") or (maintenant + DUREE_PROPOSITION).isoformat(timespec="seconds")}
                     props.append(p)
-                    await self.noter(maintenant, routine.id, f"Proposé : {d['texte']}", proposition=p["id"])
+                    await self.noter(maintenant, routine.id, f"Proposé : {d['texte']}", proposition=p["id"], fil=p["id"])
                     try:
                         await self.ha.appeler("persistent_notification.create", {
                             "notification_id": p["id"], "title": f"GM Pilote : {routine.nom}",
@@ -644,8 +685,10 @@ class Pilote:
                                     remplacees={r.id for r in self.routines if isinstance(r, FicheRoutine) and r.fiche.get("mode") != "Désactivé"}),
             "programmations": self.programmations,
             "propositions": [{k: p[k] for k in ("id", "routine", "texte", "cree", "expire")} for p in self.mem["propositions"]],
+            "passees": [{k: p.get(k) for k in ("id", "routine", "texte", "etat", "fin")} for p in self._passees(maintenant)],
             "journal": [{"id": x.get("id"), "le": x.get("le"), "routine": x.get("routine") or x.get("strategie"), "texte": x.get("texte"), "cle": x.get("cle"),
-                         "origine": x.get("origine"), "inverse": bool(x.get("inverse")), "annule": x.get("annule")} for x in self.journal()],
+                         "origine": x.get("origine"), "inverse": bool(x.get("inverse")), "annule": x.get("annule"),
+                         "refait": x.get("refait"), "fil": x.get("fil") or x.get("id"), "action": bool(x.get("etapes"))} for x in self.journal()],
         }
         # Chaque publication est une ligne dans la base de Home Assistant : on ne republie que si l'état a changé
         # (ou toutes les 10 min, pour le signe de vie lu par la surveillance) — 01/12/2026 : 120 lignes de 15 Ko par heure avant.

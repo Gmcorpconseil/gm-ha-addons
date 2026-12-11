@@ -445,3 +445,52 @@ async def test_un_appareil_sans_reponse_ne_bloque_pas_les_autres(tmp_path):
         {"service": "switch.turn_on", "entite": "switch.autre"}]})
     assert r and ha.appels == [("switch.turn_off", "switch.ce"), ("switch.turn_on", "switch.autre")]
     assert "sans réponse de climate.lent (le reste est fait)" in p.fichier_journal.read_text()
+
+
+async def test_revenir_sur_une_decision_pendant_24_h(tmp_path):
+    """Telegram (Grégory, 11/12/2026) : proposition expirée puis faite quand même, annulée puis refaite ; refusée puis faite
+    quand même ; au-delà de 24 h, plus rien. Chaque histoire garde le même « fil »."""
+    ha = faux()
+    p = Pilote(ha, OPT, tmp_path)
+    for m in (0, 1, 2, 3):
+        await p.cycle(MIDI + timedelta(minutes=m))
+    prop = ha.publie["sensor.gm_pilote"][1]["propositions"][0]
+    ha.e["sensor.reseau"]["state"] = "-300"               # le surplus retombe : pas de nouvelle proposition
+    await p.cycle(MIDI + timedelta(minutes=20))           # 15 min sans réponse : expirée, gardée dans « passees »
+    attrs = ha.publie["sensor.gm_pilote"][1]
+    assert not attrs["propositions"] and attrs["passees"][0]["id"] == prop["id"] and attrs["passees"][0]["etat"] == "expiree"
+    ha.e["input_text.gm_pilote_decision"]["state"] = f"accepter:{prop['id']}"
+    await p.cycle(MIDI + timedelta(minutes=40))
+    attrs = ha.publie["sensor.gm_pilote"][1]
+    assert ha.e["switch.ce"]["state"] == "on" and not attrs["passees"]
+    fait = attrs["journal"][0]
+    assert fait["texte"].startswith("Fait quand même") and fait["fil"] == prop["id"] and fait["action"] and fait["inverse"]
+    ha.e["input_text.gm_pilote_decision"]["state"] = f"annuler:{fait['id']}"
+    await p.cycle(MIDI + timedelta(minutes=41))
+    annul = ha.publie["sensor.gm_pilote"][1]["journal"][0]
+    assert ha.e["switch.ce"]["state"] == "off" and annul["annule"] == fait["id"] and annul["fil"] == prop["id"]
+    ha.e["input_text.gm_pilote_decision"]["state"] = f"refaire:{annul['id']}"   # l'identifiant de la ligne « Annulé » suffit
+    await p.cycle(MIDI + timedelta(minutes=42))
+    refait = ha.publie["sensor.gm_pilote"][1]["journal"][0]
+    assert ha.e["switch.ce"]["state"] == "on" and refait["refait"] == fait["id"] and refait["fil"] == prop["id"]
+    assert refait["texte"].startswith("Refait :") and "Fait quand même" not in refait["texte"]
+    ha.e["input_text.gm_pilote_decision"]["state"] = f"refaire:{fait['id']}"    # déjà refaite : ignoré
+    await p.cycle(MIDI + timedelta(minutes=43))
+    assert ha.publie["sensor.gm_pilote"][1]["journal"][0]["id"] == refait["id"]
+
+
+async def test_refusee_puis_faite_quand_meme_et_limite_de_24_h(tmp_path):
+    ha = faux()
+    p = Pilote(ha, OPT, tmp_path)
+    for m in (0, 1, 2, 3):
+        await p.cycle(MIDI + timedelta(minutes=m))
+    prop = ha.publie["sensor.gm_pilote"][1]["propositions"][0]
+    ha.e["input_text.gm_pilote_decision"]["state"] = f"refuser:{prop['id']}"
+    await p.cycle(MIDI + timedelta(minutes=4))
+    attrs = ha.publie["sensor.gm_pilote"][1]
+    assert attrs["passees"][0]["etat"] == "refusee" and attrs["journal"][0]["fil"] == prop["id"] and ha.e["switch.ce"]["state"] == "off"
+    # 25 h plus tard : la proposition n'est plus rattrapable
+    ha.e["input_text.gm_pilote_decision"]["state"] = f"accepter:{prop['id']}"
+    ha.e["sensor.reseau"]["state"] = "500"
+    await p.cycle(MIDI + timedelta(hours=25))
+    assert ha.e["switch.ce"]["state"] == "off" and not ha.publie["sensor.gm_pilote"][1]["passees"]

@@ -61,7 +61,12 @@ communs (`pilote.py`). Aucune exposition réseau : l'extension parle seulement �
   `input_number.chauffe_eau_demarrages_max_par_jour`.
 - **Décisions de Grégory** : GM Home écrit `accepter:<id>`, `refuser:<id>` ou `annuler:<id>` dans
   `input_text.gm_pilote_decision` ; l'agent l'applique et le vide. Refus ou annulation : la routine se retire 1 h.
-- **État publié** : `sensor.gm_pilote` (`routines`, `propositions`, `journal` des 30 dernières lignes, `pilotes`, `chocs`).
+  Depuis 0.15.0 (Telegram, 11/12/2026), on peut revenir sur une décision pendant **24 h** : `accepter:<id>` d'une
+  proposition expirée ou refusée la fait quand même ; `refaire:<id>` refait une action annulée (id de l'action ou de la
+  ligne « Annulé »). Garde-fous et priorités sont revérifiés à chaque fois. Chaque ligne du journal porte un `fil` (même
+  valeur pour une proposition, son action, son annulation et sa reprise).
+- **État publié** : `sensor.gm_pilote` (`routines`, `propositions`, `passees` (expirées ou refusées, 24 h), `journal` des
+  30 dernières lignes avec `fil`, `action`, `annule`, `refait`, `pilotes`, `chocs`).
   Journal complet : `/data/journal.jsonl`, et carnet de bord de Home Assistant.
 - **Garde-fous communs** : services `switch.turn_on/off`, `climate.set_temperature/set_hvac_mode/set_preset_mode`, une
   entité par étape, parmi les appareils déclarés par la routine ; jamais la serrure, l'alarme ni les thermostats Moes
