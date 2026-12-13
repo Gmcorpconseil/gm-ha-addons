@@ -494,3 +494,50 @@ async def test_refusee_puis_faite_quand_meme_et_limite_de_24_h(tmp_path):
     ha.e["sensor.reseau"]["state"] = "500"
     await p.cycle(MIDI + timedelta(hours=25))
     assert ha.e["switch.ce"]["state"] == "off" and not ha.publie["sensor.gm_pilote"][1]["passees"]
+
+
+async def test_appareils_ajoutes_et_retires_signales(tmp_path):
+    """Demande de Grégory (13/12/2026) : GM Home signale les appareils ajoutés ou retirés."""
+    class HA:
+        def __init__(self):
+            self.appareils, self.appels = {}, []
+
+        async def rendre(self, modele):
+            if "integration_entities" in modele:
+                return "switch.une_prise"
+            return json.dumps(self.appareils)
+
+        async def appeler(self, service, donnees):
+            self.appels.append((service, donnees))
+    ha = HA()
+    p = Pilote(ha, OPT, tmp_path)
+    p.etats = {}
+    ha.appareils = {"a": ["Radiateur Ninon", "Chambre Ninon", "SONOFF", "TH16R2"], "b": ["Groupe 5 panneaux", None, "Tuya", None]}
+    await p.relever_appareils(MIDI)                                  # premier relevé : référence, rien à signaler
+    assert not p.mem.get("appareils_recents")
+    ha.appareils = {"a": ha.appareils["a"], "c": ["Groupe 5 panneaux", None, "Tuya", "Nous A6M"],   # même nom : remplacée, pas retirée
+                    "d": [" Chauffage Salle de bain de l'étage", "Salle de bain de l'étage", "Tuya", "  (unsupported)"],
+                    "e": [" Chauffage Salle de bain de l'étage", "Salle de bain de l'étage", "Tuya", None]}   # Tuya + Xtend Tuya : un seul
+    await p.relever_appareils(MIDI + timedelta(minutes=30))           # moins d'une heure : pas de relevé
+    assert not p.mem.get("appareils_recents")
+    await p.relever_appareils(MIDI + timedelta(hours=1))
+    r = p.mem["appareils_recents"]
+    assert [(x["quoi"], x["nom"]) for x in r] == [("ajoute", "Groupe 5 panneaux"), ("ajoute", "Chauffage Salle de bain de l'étage")]
+    texte = p.fichier_journal.read_text()
+    assert "Nouvel appareil : Chauffage Salle de bain de l'étage (Tuya), pièce Salle de bain de l'étage" in texte and "appareil_ajoute" in texte
+    ha.appareils = {"c": ha.appareils["c"]}
+    await p.relever_appareils(MIDI + timedelta(hours=2))
+    assert [x["nom"] for x in p.mem["appareils_recents"] if x["quoi"] == "retire"] == ["Radiateur Ninon", "Chauffage Salle de bain de l'étage"]
+    # la nuit, 10 min après le nettoyage : rechargement des intégrations cloud, une fois
+    nuit = datetime(2026, 7, 2, 3, 41, tzinfo=PARIS)
+    await p.relever_appareils(nuit)
+    assert [a for a in ha.appels if a[0] == "homeassistant.reload_config_entry"] == [("homeassistant.reload_config_entry", {"entity_id": "switch.une_prise"})] * 3
+    await p.relever_appareils(nuit + timedelta(minutes=1))
+    assert len([a for a in ha.appels if a[0] == "homeassistant.reload_config_entry"]) == 3
+    # jamais en journée au redémarrage ; sur demande (bouton de GM Home) à tout moment
+    p.mem["recherche_nuit"] = None
+    await p.relever_appareils(MIDI + timedelta(days=1, hours=3))
+    assert len([a for a in ha.appels if a[0] == "homeassistant.reload_config_entry"]) == 3
+    p.etats = {"input_text.gm_pilote_decision": {"state": "rechercher:appareils"}}
+    await p.lire_decision(MIDI)
+    assert len([a for a in ha.appels if a[0] == "homeassistant.reload_config_entry"]) == 6

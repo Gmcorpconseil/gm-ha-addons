@@ -22,7 +22,7 @@ import atelier
 from fiches import FICHES_PAR_DEFAUT, FicheRoutine, type_appareil, verifier_fiche
 from routines import compagnon_prog, DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.15.0"
+VERSION = "0.16.0"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
@@ -70,6 +70,15 @@ MODELE_INVENTAIRE = ("{% set ns = namespace(l=[]) %}{% for s in states.climate|l
                      " 'defined')|selectattr('attributes.device_class', 'eq', 'temperature')|list %}"
                      "{% set ns.l = ns.l + [[s.entity_id, s.name, area_name(s.entity_id), floor_name(s.entity_id)]] %}"
                      "{% endfor %}{{ ns.l | tojson }}")
+
+# Appareils de Home Assistant (hors téléphones vus par la Freebox, qui changent d'identité sans cesse) : id → [nom, pièce,
+# fabricant, modèle]. Sert à signaler les appareils ajoutés ou retirés (demande de Grégory, 13/12/2026).
+MODELE_APPAREILS = ("{% set ns = namespace(d={}) %}{% for s in states if s.domain != 'device_tracker' %}{% set d = device_id(s.entity_id) %}"
+                    "{% if d and d not in ns.d %}{% set ns.d = dict(ns.d, **{d: [device_attr(d, 'name_by_user') or device_attr(d, 'name'),"
+                    " area_name(d), device_attr(d, 'manufacturer'), device_attr(d, 'model')]}) %}{% endif %}{% endfor %}{{ ns.d | tojson }}")
+# Intégrations « cloud » qui ne découvrent un nouvel appareil qu'au rechargement (Smart Life / Tuya, eWeLink / Sonoff)
+INTEGRATIONS_CLOUD = ("tuya", "xtend_tuya", "sonoff")
+APPAREILS_RECENTS = 20
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("gm_pilote")
@@ -178,6 +187,7 @@ class Pilote:
         self._publie, self._publie_etat, self._publie_le = None, None, None          # demandes de l'atelier reçues par l'événement gm_pilote_fiche
         self.mem.setdefault("demandes", [])
         self.programmations, self.programmations_le = self.mem.get("programmations", []), None
+        self.appareils_le = None
 
     # ---------- fiches ----------
     @property
@@ -382,6 +392,8 @@ class Pilote:
             await self._notifier_retrait(prop)
         elif verbe in ("mode", "regler"):
             await self.regler_fiche(maintenant, verbe, ident)
+        elif verbe == "rechercher" and ident == "appareils":   # bouton de GM Home : recharger les intégrations cloud tout de suite
+            await self.rechercher_appareils(maintenant, "demande de Grégory")
         elif verbe == "annuler":
             lignes = self.journal(limite=500)
             ligne = next((x for x in lignes if x["id"] == ident), None)
@@ -590,6 +602,70 @@ class Pilote:
                 continue
             await self.noter(maintenant, "nettoyage", f"Historique nettoyé (gardé {int(regle.get('jours', 3))} j) : {', '.join(globs)[:120]}")
 
+    async def rechercher_appareils(self, maintenant, raison):
+        """Recharge les intégrations cloud (Tuya, Sonoff…) pour qu'elles découvrent les appareils ajoutés dans leur appli,
+        puis relève les appareils 3 min plus tard (le temps du rechargement)."""
+        faits = []
+        for integ in INTEGRATIONS_CLOUD:
+            try:
+                ent = (await self.ha.rendre(f"{{{{ integration_entities('{integ}') | first | default('') }}}}")).strip()
+                if ent:
+                    await self.ha.appeler("homeassistant.reload_config_entry", {"entity_id": ent})
+                    faits.append(integ)
+            except Exception as err:  # noqa: BLE001
+                log.warning("rechargement de %s impossible : %s", integ, err)
+        self.mem["recherche_le"] = maintenant.isoformat()
+        self.appareils_le = maintenant - timedelta(hours=1) + timedelta(minutes=3)
+        await self.noter(maintenant, "appareils", f"Recherche de nouveaux appareils ({raison}) : {', '.join(faits) or 'aucune intégration'} rechargée(s)")
+
+    async def relever_appareils(self, maintenant):
+        """Une fois par heure : appareils ajoutés ou retirés depuis le dernier relevé → journal (alerte Hector par GM Home).
+        Chaque nuit à l'heure du nettoyage + 10 min : rechargement des intégrations cloud (nouveaux appareils de leurs applis)."""
+        h, m = (int(x) for x in str(self.opt.get("nettoyage_heure", "03:30")).split(":"))
+        jour = maintenant.date().isoformat()
+        depuis = (maintenant.hour * 60 + maintenant.minute) - (h * 60 + m + 10)
+        if self.mem.get("recherche_nuit") != jour and 0 <= depuis < 90:   # la nuit seulement (jamais au redémarrage en journée)
+            self.mem["recherche_nuit"] = jour
+            await self.rechercher_appareils(maintenant, "chaque nuit")
+            return
+        if self.appareils_le and maintenant - self.appareils_le < timedelta(hours=1):
+            return
+        self.appareils_le = maintenant
+        try:
+            actuels = json.loads(await self.ha.rendre(MODELE_APPAREILS))
+        except Exception as err:  # noqa: BLE001 — on garde le dernier relevé
+            log.warning("appareils illisibles : %s", err)
+            return
+        if not isinstance(actuels, dict) or not actuels:   # réponse inattendue ou Home Assistant qui démarre : rien à conclure
+            return
+        connus = self.mem.get("appareils")
+        self.mem["appareils"] = actuels
+        if connus is None:   # premier relevé : référence, rien à signaler
+            return
+
+        def regrouper(ids, source):   # un appareil Tuya apparaît deux fois (Tuya et Xtend Tuya) : un seul signalement par nom
+            vus = {}
+            for i in ids:
+                nom, piece, fab, modele = (source[i] + [None] * 4)[:4]
+                cle = str(nom or i).strip()
+                vus.setdefault(cle, {"nom": cle, "piece": piece, "fabricant": fab, "modele": str(modele or "").replace("(unsupported)", "").strip() or None})
+            return list(vus.values())
+        nouveaux = regrouper([i for i in actuels if i not in connus], actuels)
+        retires = regrouper([i for i in connus if i not in actuels], connus)
+        noms_actuels = {str(v[0] or "").strip() for v in actuels.values()}
+        retires = [x for x in retires if x["nom"] not in noms_actuels]   # remplacé par un appareil du même nom : pas « retiré »
+        recents = self.mem.setdefault("appareils_recents", [])
+        for quoi, liste in (("ajoute", nouveaux), ("retire", retires)):
+            for a in liste:
+                detail = " — ".join(x for x in (a["fabricant"], a["modele"]) if x)
+                if quoi == "ajoute":
+                    texte = f"Nouvel appareil : {a['nom']}" + (f" ({detail})" if detail else "") + (f", pièce {a['piece']}" if a["piece"] else ", à ranger dans une pièce")
+                else:
+                    texte = f"Appareil retiré : {a['nom']}" + (f" ({detail})" if detail else "")
+                await self.noter(maintenant, "appareils", texte, cle=f"appareil_{quoi}")
+                recents.append({"le": maintenant.isoformat(timespec="minutes"), "quoi": quoi, **a})
+        del recents[:-APPAREILS_RECENTS]
+
     async def apprendre_rapport(self, maintenant):
         """Rapport de production groupe 2 / groupe 5 (sert à estimer la production quand un groupe ne répond plus,
         capteur « Production solaire » de Home Assistant). Appris sur les moments où les deux groupes produisent en même
@@ -684,6 +760,8 @@ class Pilote:
             "chocs": analyser_chocs(self.routines, self.etats, self.programmations,
                                     remplacees={r.id for r in self.routines if isinstance(r, FicheRoutine) and r.fiche.get("mode") != "Désactivé"}),
             "programmations": self.programmations,
+            "appareils": {"nombre": len(self.mem.get("appareils") or {}), "recents": self.mem.get("appareils_recents", []),
+                          "recherche_le": self.mem.get("recherche_le")},
             "propositions": [{k: p[k] for k in ("id", "routine", "texte", "cree", "expire")} for p in self.mem["propositions"]],
             "passees": [{k: p.get(k) for k in ("id", "routine", "texte", "etat", "fin")} for p in self._passees(maintenant)],
             "journal": [{"id": x.get("id"), "le": x.get("le"), "routine": x.get("routine") or x.get("strategie"), "texte": x.get("texte"), "cle": x.get("cle"),
@@ -722,6 +800,7 @@ class Pilote:
         if avec_routines:
             await self.relever_inventaire(maintenant)
             await self.relever_programmations(maintenant)
+            await self.relever_appareils(maintenant)
             await self.apprendre_rapport(maintenant)
             await self.recopier_derogation(maintenant)
             await self.nettoyer(maintenant)
