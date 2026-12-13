@@ -22,7 +22,7 @@ import atelier
 from fiches import FICHES_PAR_DEFAUT, FicheRoutine, type_appareil, verifier_fiche
 from routines import compagnon_prog, DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.16.0"
+VERSION = "0.16.1"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
@@ -668,26 +668,48 @@ class Pilote:
 
     async def apprendre_rapport(self, maintenant):
         """Rapport de production groupe 2 / groupe 5 (sert à estimer la production quand un groupe ne répond plus,
-        capteur « Production solaire » de Home Assistant). Appris sur les moments où les deux groupes produisent en même
-        temps (groupe 5 > 150 W, groupe 2 > 50 W) ; chaque jour d'au moins 1 h de mesures communes ajuste le rapport de 20 %."""
+        capteur « Production solaire » de Home Assistant). Les deux groupes n'ont pas tout à fait la même orientation : le
+        rapport est calculé sur des JOURNÉES ENTIÈRES (Grégory, 13/12/2026) — énergie de chaque groupe intégrée du lever au
+        coucher, journée retenue seulement si aucun groupe n'a manqué plus de 30 min pendant que l'autre produisait et si
+        le groupe 5 a fait au moins 0,2 kWh — puis sur les 30 dernières journées retenues (somme groupe 2 / somme
+        groupe 5), à partir de 3 journées."""
         g5, g2 = _nombre(self._etat(self.opt["groupe_5"])), _nombre(self._etat(self.opt["groupe_2"]))
-        m = self.mem.setdefault("rapport", {})
+        m = self.mem.get("rapport") or {}
+        if "jours" not in m:   # mémoire de l'ancienne méthode (mesures instantanées) : on repart de zéro
+            m = {"jours": []}
+        self.mem["rapport"] = m
         jour = maintenant.date().isoformat()
         if m.get("jour") != jour:
-            if m.get("n", 0) >= 120 and m.get("s5", 0) > 0:  # 120 tours de 30 s = 1 h de mesures communes
-                actuel = _nombre(self._etat(self.opt["rapport_groupes"])) or 0.5
-                mesure = m["s2"] / m["s5"]
-                nouveau = round(min(3.0, max(0.1, 0.8 * actuel + 0.2 * mesure)), 2)
-                if abs(nouveau - actuel) >= 0.01:
-                    await self.ha.appeler("input_number.set_value", {"entity_id": self.opt["rapport_groupes"], "value": nouveau})
-                    await self.noter(maintenant, "production", f"Rapport groupe 2 / groupe 5 ajusté : {actuel:g} → {nouveau:g} "
-                                     f"(mesuré {mesure:.2f} le {m['jour']})".replace(".", ","))
-            m.clear()
-            m.update(jour=jour, n=0, s2=0.0, s5=0.0)
-        if g5 is not None and g2 is not None and g5 > 150 and g2 > 50:
-            m["n"] += 1
-            m["s5"] += g5
-            m["s2"] += g2
+            if m.get("jour"):
+                await self._cloturer_journee(maintenant, m)
+            m.update(jour=jour, e2=0.0, e5=0.0, trou=0.0, dernier=None)
+        dernier = datetime.fromisoformat(m["dernier"]) if m.get("dernier") else None
+        m["dernier"] = maintenant.isoformat()
+        if not dernier:
+            return
+        pas = min((maintenant - dernier).total_seconds(), 120)
+        if g5 is not None and g2 is not None:
+            m["e5"] += max(g5, 0) * pas / 3600
+            m["e2"] += max(g2, 0) * pas / 3600
+        elif (g5 or 0) > 20 or (g2 or 0) > 20:   # un groupe muet pendant que l'autre produit
+            m["trou"] += pas
+
+    RAPPORT_JOURS, RAPPORT_MINI_JOURS = 30, 3
+
+    async def _cloturer_journee(self, maintenant, m):
+        e2, e5, trou = m.get("e2", 0), m.get("e5", 0), m.get("trou", 0)
+        if trou > 1800 or e5 < 200:
+            log.info("rapport des groupes : journée du %s écartée (trou %d min, groupe 5 %d Wh)", m["jour"], trou / 60, e5)
+            return
+        m["jours"] = (m["jours"] + [{"jour": m["jour"], "e2": round(e2), "e5": round(e5)}])[-self.RAPPORT_JOURS:]
+        if len(m["jours"]) < self.RAPPORT_MINI_JOURS:
+            return
+        nouveau = round(min(3.0, max(0.1, sum(x["e2"] for x in m["jours"]) / sum(x["e5"] for x in m["jours"]))), 2)
+        actuel = _nombre(self._etat(self.opt["rapport_groupes"])) or 0.5
+        if abs(nouveau - actuel) >= 0.01:
+            await self.ha.appeler("input_number.set_value", {"entity_id": self.opt["rapport_groupes"], "value": nouveau})
+            await self.noter(maintenant, "production", f"Rapport groupe 2 / groupe 5 ajusté : {actuel:g} → {nouveau:g} "
+                             f"(sur {len(m['jours'])} journées entières, la dernière : {e2 / 1000:.2f} / {e5 / 1000:.2f} kWh)".replace(".", ","))
 
     async def tour(self, maintenant):
         obs = self.observations()

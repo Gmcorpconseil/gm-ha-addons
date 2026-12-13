@@ -382,23 +382,30 @@ async def test_boucle_releve_programmations(tmp_path):
     assert any(c["exterieur"] and "chauffe_eau" in c["routines"] for c in a["chocs"])
 
 
-async def test_rapport_des_groupes_appris_sur_les_mesures_communes(tmp_path):
+async def test_rapport_des_groupes_sur_des_journees_entieres(tmp_path):
+    """Grégory (13/12/2026) : orientations un peu différentes → rapport sur des journées entières, 30 dernières."""
     ha = faux()
     ha.e["input_number.rapport_groupe_2_groupe_5"] = {"entity_id": "input_number.rapport_groupe_2_groupe_5", "state": "0.5"}
     p = Pilote(ha, OPT, tmp_path)
     p.etats = await ha.etats()
-    # jour 1 : 2 h de mesures communes, groupe 2 = 0,8 × groupe 5
-    ha_e = p.etats
-    ha_e["sensor.groupe_5_panneaux_puissance"] = {"state": "1000"}; ha_e["sensor.groupe_2_panneaux_puissance"] = {"state": "800"}
-    for i in range(240):
-        await p.apprendre_rapport(MIDI + timedelta(seconds=30 * i))
-    # un seul groupe : rien n'est compté
-    ha_e["sensor.groupe_5_panneaux_puissance"] = {"state": "unavailable"}
-    await p.apprendre_rapport(MIDI + timedelta(hours=3))
-    assert p.mem["rapport"]["n"] == 240
-    await p.apprendre_rapport(MIDI + timedelta(days=1))          # changement de jour : ajustement de 20 %
-    assert ("input_number.set_value", {"entity_id": "input_number.rapport_groupe_2_groupe_5", "value": 0.56}) in ha.appels
-    assert p.mem["rapport"]["n"] == 0
+    e = p.etats
+
+    async def journee(jour, w5, w2, trou_min=0):
+        debut = datetime(2026, 12, jour, 9, 0, tzinfo=PARIS)
+        for i in range(8 * 60 * 2):                       # 8 h de soleil, un relevé toutes les 30 s
+            muet = i < trou_min * 2
+            e["sensor.groupe_5_panneaux_puissance"] = {"state": "unavailable" if muet else str(w5)}
+            e["sensor.groupe_2_panneaux_puissance"] = {"state": str(w2)}
+            await p.apprendre_rapport(debut + timedelta(seconds=30 * i))
+    await journee(1, 500, 150)                             # 4 kWh / 1,2 kWh
+    await journee(2, 250, 100)                             # 2 kWh / 0,8 kWh
+    await journee(3, 600, 150, trou_min=45)                # groupe 5 muet 45 min : journée écartée
+    await journee(4, 400, 160)                             # 3,2 kWh / 1,28 kWh
+    assert [x["jour"] for x in p.mem["rapport"]["jours"]] == ["2026-12-01", "2026-12-02"]
+    assert not [a for a in ha.appels if a[0] == "input_number.set_value"]       # moins de 3 journées : rien
+    await p.apprendre_rapport(datetime(2026, 12, 5, 9, 0, tzinfo=PARIS))       # clôture du 4 : 3 journées
+    assert ("input_number.set_value", {"entity_id": "input_number.rapport_groupe_2_groupe_5", "value": 0.36}) in ha.appels   # 3,28 / 9,2
+    assert "sur 3 journées entières" in p.fichier_journal.read_text()
 
 
 async def test_publication_seulement_si_changement_et_nettoyage_de_nuit(tmp_path):
