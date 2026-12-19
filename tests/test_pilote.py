@@ -535,16 +535,32 @@ async def test_appareils_ajoutes_et_retires_signales(tmp_path):
     ha.appareils = {"c": ha.appareils["c"]}
     await p.relever_appareils(MIDI + timedelta(hours=2))
     assert [x["nom"] for x in p.mem["appareils_recents"] if x["quoi"] == "retire"] == ["Radiateur Ninon", "Chauffage Salle de bain de l'étage"]
-    # la nuit, 10 min après le nettoyage : rechargement des intégrations cloud, une fois
-    nuit = datetime(2026, 7, 2, 3, 41, tzinfo=PARIS)
-    await p.relever_appareils(nuit)
-    assert [a for a in ha.appels if a[0] == "homeassistant.reload_config_entry"] == [("homeassistant.reload_config_entry", {"entity_id": "switch.une_prise"})] * 3
-    await p.relever_appareils(nuit + timedelta(minutes=1))
-    assert len([a for a in ha.appels if a[0] == "homeassistant.reload_config_entry"]) == 3
-    # jamais en journée au redémarrage ; sur demande (bouton de GM Home) à tout moment
-    p.mem["recherche_nuit"] = None
-    await p.relever_appareils(MIDI + timedelta(days=1, hours=3))
-    assert len([a for a in ha.appels if a[0] == "homeassistant.reload_config_entry"]) == 3
+    # plus jamais de rechargement la nuit (19/12/2026 : énergie du compteur figée) ; seulement sur demande
+    await p.relever_appareils(datetime(2026, 7, 2, 3, 41, tzinfo=PARIS))
+    assert not [a for a in ha.appels if a[0] == "homeassistant.reload_config_entry"]
     p.etats = {"input_text.gm_pilote_decision": {"state": "rechercher:appareils"}}
     await p.lire_decision(MIDI)
-    assert len([a for a in ha.appels if a[0] == "homeassistant.reload_config_entry"]) == 6
+    assert len([a for a in ha.appels if a[0] == "homeassistant.reload_config_entry"]) == 3
+
+
+async def test_compteur_fige_apres_une_recherche_d_appareils(tmp_path):
+    class HA:
+        appels = []
+
+        async def rendre(self, modele):
+            return "switch.une_prise"
+
+        async def appeler(self, service, donnees):
+            self.appels.append(service)
+    p = Pilote(HA(), OPT, tmp_path)
+    p.etats = {"sensor.compteur_maison_energie_totale": {"state": "9490.84"}, "sensor.reseau": {"state": "1800"}}
+    await p.rechercher_appareils(MIDI, "demande de Grégory")
+    await p.verifier_compteur(MIDI + timedelta(minutes=10))             # trop tôt
+    assert "mesure_figee" not in p.fichier_journal.read_text()
+    await p.verifier_compteur(MIDI + timedelta(minutes=15))
+    assert "mesure figée" in p.fichier_journal.read_text() and not p.mem.get("verif_compteur")
+    # énergie qui avance : rien
+    await p.rechercher_appareils(MIDI + timedelta(hours=1), "demande de Grégory")
+    p.etats["sensor.compteur_maison_energie_totale"] = {"state": "9491.30"}
+    await p.verifier_compteur(MIDI + timedelta(hours=1, minutes=16))
+    assert p.fichier_journal.read_text().count("mesure figée") == 1

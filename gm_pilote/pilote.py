@@ -22,7 +22,7 @@ import atelier
 from fiches import FICHES_PAR_DEFAUT, FicheRoutine, type_appareil, verifier_fiche
 from routines import compagnon_prog, DUREE_PROPOSITION, MODES, analyser_chocs, creer_routines, programmations_observees
 
-VERSION = "0.16.1"
+VERSION = "0.17.0"
 DONNEES = Path(os.environ.get("GM_PILOTE_DATA", "/data"))
 FUSEAU = ZoneInfo("Europe/Paris")
 ENTITE_ETAT = "sensor.gm_pilote"
@@ -78,6 +78,7 @@ MODELE_APPAREILS = ("{% set ns = namespace(d={}) %}{% for s in states if s.domai
                     " area_name(d), device_attr(d, 'manufacturer'), device_attr(d, 'model')]}) %}{% endif %}{% endfor %}{{ ns.d | tojson }}")
 # Intégrations « cloud » qui ne découvrent un nouvel appareil qu'au rechargement (Smart Life / Tuya, eWeLink / Sonoff)
 INTEGRATIONS_CLOUD = ("tuya", "xtend_tuya", "sonoff")
+COMPTEUR_ENERGIE = "sensor.compteur_maison_energie_totale"
 APPAREILS_RECENTS = 20
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -615,19 +616,28 @@ class Pilote:
             except Exception as err:  # noqa: BLE001
                 log.warning("rechargement de %s impossible : %s", integ, err)
         self.mem["recherche_le"] = maintenant.isoformat()
+        # Vérification 15 min plus tard : le rechargement de Tuya a déjà figé l'énergie du compteur (19/12/2026, 3 h 40 → 11 h 20)
+        self.mem["verif_compteur"] = {"le": maintenant.isoformat(), "energie": self._etat(COMPTEUR_ENERGIE)}
         self.appareils_le = maintenant - timedelta(hours=1) + timedelta(minutes=3)
         await self.noter(maintenant, "appareils", f"Recherche de nouveaux appareils ({raison}) : {', '.join(faits) or 'aucune intégration'} rechargée(s)")
 
+    async def verifier_compteur(self, maintenant):
+        """15 min après une recherche d'appareils : l'énergie du compteur doit avoir avancé si la maison soutire du courant."""
+        v = self.mem.get("verif_compteur")
+        if not v or maintenant - datetime.fromisoformat(v["le"]) < timedelta(minutes=15):
+            return
+        del self.mem["verif_compteur"]
+        p = _nombre(self._etat(self.opt["puissance_reseau"]))
+        if p is not None and p > 150 and self._etat(COMPTEUR_ENERGIE) == v.get("energie"):
+            await self.noter(maintenant, "appareils", "⚠️ Compteur : l'énergie cumulée ne bouge plus depuis la recherche d'appareils "
+                             f"(maison à {round(p)} W) — mesure figée, l'historique de consommation sera faux", cle="mesure_figee")
+
     async def relever_appareils(self, maintenant):
         """Une fois par heure : appareils ajoutés ou retirés depuis le dernier relevé → journal (alerte Hector par GM Home).
-        Chaque nuit à l'heure du nettoyage + 10 min : rechargement des intégrations cloud (nouveaux appareils de leurs applis)."""
-        h, m = (int(x) for x in str(self.opt.get("nettoyage_heure", "03:30")).split(":"))
-        jour = maintenant.date().isoformat()
-        depuis = (maintenant.hour * 60 + maintenant.minute) - (h * 60 + m + 10)
-        if self.mem.get("recherche_nuit") != jour and 0 <= depuis < 90:   # la nuit seulement (jamais au redémarrage en journée)
-            self.mem["recherche_nuit"] = jour
-            await self.rechercher_appareils(maintenant, "chaque nuit")
-            return
+        Plus de rechargement de nuit des intégrations cloud (19/12/2026 : celui de 3 h 40 a figé l'énergie du compteur
+        Tuya jusqu'à 11 h 20, faux pic de 8,2 kWh) : seulement sur demande (bouton « Chercher » de GM Home), puis contrôle
+        du compteur 15 min après."""
+        await self.verifier_compteur(maintenant)
         if self.appareils_le and maintenant - self.appareils_le < timedelta(hours=1):
             return
         self.appareils_le = maintenant
